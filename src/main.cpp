@@ -174,7 +174,8 @@ struct Session {
             if (u.size() == 6) {
                 label = u;
                 const long secs = std::stol(u.substr(0, 2)) * 3600 + std::stol(u.substr(2, 2)) * 60 + std::stol(u.substr(4, 2));
-                slot = long(std::floor(secs / trperiod));
+                // Labels are whole seconds, FT4 slots start on half seconds: 22 (truncated) and 23 (rounded) are 22.5
+                slot = long(std::floor((secs + 0.5) / trperiod));
             }
         }
     }
