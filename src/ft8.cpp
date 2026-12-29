@@ -49,7 +49,8 @@ Spectrum spectrum(const float* dd)
         fftr(x.data(), NFFT1, cx.data());
         for (int i = 1; i <= NH1; ++i) sp.s[size_t(j - 1) * NH1 + (i - 1)] = std::norm(cx[i]);
     }
-    // Noise: the 10% point over time of each bin, as an exponential variable's mean, smoothed across 50 Hz.
+    // Noise: the 10% point over time of each bin, as an exponential variable's mean; then the 30% point of those
+    // within 300 Hz, so that a station, which fills its own 50 Hz, does not count as noise.
     std::vector<float> q(NH1), col(NHSYM);
     for (int i = 1; i <= NH1; ++i) {
         for (int m = 1; m <= NHSYM; ++m) col[m - 1] = sp.at(i, m);
@@ -57,11 +58,12 @@ Spectrum spectrum(const float* dd)
         q[i - 1] = col[NHSYM / 10] / 0.10536f * 90000.f / NSPS;
     }
     sp.noise.resize(NH1);
+    std::vector<float> w;
     for (int i = 0; i < NH1; ++i) {
-        std::vector<float> w;
-        for (int k = std::max(0, i - 8); k <= std::min(NH1 - 1, i + 8); ++k) w.push_back(q[k]);
-        std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
-        sp.noise[i] = w[w.size() / 2];
+        w.clear();
+        for (int k = std::max(0, i - 96); k <= std::min(NH1 - 1, i + 96); ++k) w.push_back(q[k]);
+        std::nth_element(w.begin(), w.begin() + w.size() * 3 / 10, w.end());
+        sp.noise[i] = w[w.size() * 3 / 10];
     }
     return sp;
 }
