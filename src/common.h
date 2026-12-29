@@ -105,6 +105,14 @@ inline bool plausibleWeak(const std::string& m, const uint8_t* bits, bool contes
     return true;
 }
 
+// "CALL CALL R GRID": sent only in VHF contests. An AP decode in this form off a contest is false: the AP bits fix the
+// calls and leave the rest to the noise (WSJT-X makes them too: 20 m, K5PTB 8A7OLF R KR85).
+inline bool rGrid(const std::string& m)
+{
+    const auto w = words(m);
+    return w.size() == 4 && w[2] == "R" && isGrid4(w[3]);
+}
+
 // An EU VHF contest message (i3 5) whose calls are both unknown hashes: nobody can be named in it, and off that
 // contest it is almost always a false decode.
 inline bool noCallKnown(const std::string& m, const uint8_t* bits)

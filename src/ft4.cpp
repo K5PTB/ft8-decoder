@@ -675,6 +675,7 @@ std::vector<Ft8Decode> Ft4Decoder::decode(const float* audio, long slot, const F
         if (!ok || known(m)) return 0;
         if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.msg.data(), opt.contest, opt.hound, snr)) return 0;
         if (opt.weakCheck && !opt.contest && noCallKnown(m, t.msg.data())) return 0;
+        if (t.ap >= 1 && opt.weakCheck && !opt.contest && rGrid(m)) return 0;
         Ft8Decode r;
         r.message = m;
         r.snr = std::max(-25, nint(snr));

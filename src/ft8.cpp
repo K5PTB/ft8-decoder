@@ -1145,6 +1145,10 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         int fresh = 0;
         for (const Try& t : tries) {
             if (!t.ok) continue;
+            // AP for the operator (types 2-6) waits until the strong stations of the first passes are gone: there a
+            // real signal next to one can come out as a reply to you (20 m, 16:20:45: K2CD K7LNY R-11 read as
+            // K5PTB BM4FKM R RQ99). A real reply stays in the audio for the next pass.
+            if (t.ap >= 2 && t.ap <= 6 && (passNo == 1 || passNo == 41 || passNo == 42)) continue;
             const double snr = take(t.tone, t.f0, t.tstart, sp);
             if (t.nsync <= 10 && snr < -25) continue;
             bool ok = false;
@@ -1357,6 +1361,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             // The plausibility check again, now that the SNR is right (the decoder's own estimate reads high in band
             // noise, which let rare message types through), and an EU VHF contest message with neither call known
             const std::string was = r.message;
+            if (r.ap >= 1 && opt.weakCheck && !opt.contest && rGrid(r.message)) r.message.clear();
             if (g->checkable && opt.weakCheck &&
                 ((snr < -10 && !plausibleWeak(r.message, g->bits.data(), opt.contest, opt.hound, snr)) ||
                  (!opt.contest && noCallKnown(r.message, g->bits.data()))))
