@@ -374,14 +374,22 @@ bool acceptable(const uint8_t* bits)
     return ok;
 }
 
-Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
+struct Front {
+    std::vector<cf> cd0;
+    double f1 = 0;
+    int ibest = 0, nsync = 0;
+    std::array<std::array<cf, 8>, NN> cs;
+};
+
+// Down-converts at the candidate's frequency, finds its start and frequency on the sync arrays, cuts the symbols.
+Front frontEnd(const Big& big, double hz, double dt)
 {
-    Try r;
-    const Ft8Options& opt = *ctx.opt;
-    std::vector<cf> cd0(NFFT2);
-    double f1 = cand.hz;
+    Front F;
+    F.cd0.resize(NFFT2);
+    std::vector<cf>& cd0 = F.cd0;
+    double f1 = hz;
     downsample(big, f1, cd0.data());
-    const int i0 = nint((cand.dt + 0.5) * 200);
+    const int i0 = nint((dt + 0.5) * 200);
     float smax = 0;
     int ibest = 0;
     for (int idt = i0 - 10; idt <= i0 + 10; ++idt) {
@@ -405,31 +413,38 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
     float ss[9];
     for (int k = 0; k < 9; ++k) ss[k] = sync8d(cd0.data(), ibest + k - 4, nullptr);
     ibest += int(std::max_element(ss, ss + 9) - ss) - 4;
-
-    std::array<std::array<cf, 8>, NN> cs;
-    std::array<std::array<float, 8>, NN> s8;
     std::array<cf, 32> sym;
+    int nsync = 0;
     for (int k = 0; k < NN; ++k) {
         const int i1 = ibest + k * 32;
         if (i1 >= 0 && i1 + 31 <= NP2 - 1) std::copy(cd0.begin() + i1, cd0.begin() + i1 + 32, sym.begin());
         else sym.fill(cf(0, 0));
         fftc(sym.data(), 32, true);
-        for (int t = 0; t < 8; ++t) {
-            cs[k][t] = sym[t] / 1000.f;
-            s8[k][t] = std::abs(sym[t]);
-        }
+        for (int t = 0; t < 8; ++t) F.cs[k][t] = sym[t] / 1000.f;
     }
-    int nsync = 0;
     for (int k = 0; k < 7; ++k)
         for (int a = 0; a < 3; ++a) {
-            const auto& v = s8[k + 36 * a];
-            if (int(std::max_element(v.begin(), v.end()) - v.begin()) == icos7[k]) ++nsync;
+            const auto& v = F.cs[k + 36 * a];
+            int best = 0;
+            for (int t = 1; t < 8; ++t)
+                if (std::abs(v[t]) > std::abs(v[best])) best = t;
+            if (best == icos7[k]) ++nsync;
         }
-    int syncmin = imetric == 2 ? 7 : 6;
-    if (opt.depth <= 2) syncmin = 8;
-    if (nsync <= syncmin) return r;
+    F.f1 = f1;
+    F.ibest = ibest;
+    F.nsync = nsync;
+    return F;
+}
 
-    std::array<float, 174> ma{}, mb{}, mc{}, md{}, me{};
+struct Metrics {
+    std::array<float, 174> a{}, b{}, c{}, d{}, e{};   // LLRs: 1, 2 and 3 symbols at a time, 1 normalized, best of 1-3
+};
+
+Metrics metrics(const Front& F, int imetric)
+{
+    const auto& cs = F.cs;
+    Metrics M;
+    auto& ma = M.a; auto& mb = M.b; auto& mc = M.c; auto& md = M.d; auto& me = M.e;
     std::array<float, 512> s2;
     for (int nsym = 1; nsym <= 3; ++nsym) {
         const int nt = 1 << (3 * nsym), ibmax = nsym == 1 ? 2 : nsym == 2 ? 5 : 8;
@@ -476,7 +491,21 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
         normalize(*m);
         for (float& v : *m) v *= 2.83f;
     }
+    return M;
+}
 
+Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
+{
+    Try r;
+    const Ft8Options& opt = *ctx.opt;
+    const Front F = frontEnd(big, cand.hz, cand.dt);
+    const double f1 = F.f1;
+    const int ibest = F.ibest, nsync = F.nsync;
+    int syncmin = imetric == 2 ? 7 : 6;
+    if (opt.depth <= 2) syncmin = 8;
+    if (nsync <= syncmin) return r;
+    const Metrics M = metrics(F, imetric);
+    const auto &ma = M.a, &mb = M.b, &mc = M.c, &md = M.d, &me = M.e;
     const Station& st = *ctx.st;
     const int prog = std::clamp(st.progress, 0, 5);
     int npasses = 5;
@@ -534,7 +563,7 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
         r.ok = true;
         std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
         r.tone = tonesOf(r.bits.data());
-        fitSignal(cd0.data(), r.tone, ibest, f1, r.tstart, r.f0);
+        fitSignal(F.cd0.data(), r.tone, ibest, f1, r.tstart, r.f0);
         r.f1 = f1;
         r.ibest = ibest;
         r.nsync = nsync;
