@@ -41,7 +41,8 @@ the candidate search nor a deeper code search is the limit in clean noise; the g
 
 `ready` names the program: `"decoder":"ft8dec"`, `"version"`, `"modes":["FT8","FT4"]`. Configure keys read: mode,
 trperiod, depth, nfa, nfb, rxfreq, tx_audio_offset_hz, mycall, mygrid, his_call, his_grid, qso_progress_state, utc,
-ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads. Commands: flush, halt. Output: ready, decode (time, snr, dt, freq,
+ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads, multithreaded_ft8 (off: one thread; WSJT-X's separate
+multithreaded decoder is not copied, since the decodes here do not depend on the thread count). Commands: flush, halt. Output: ready, decode (time, snr, dt, freq,
 message, ap, plus hard and pass), decode_finished, error. Each period decodes once, when its audio is complete; there is
 no live mode with early passes yet.
 

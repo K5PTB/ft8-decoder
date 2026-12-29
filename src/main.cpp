@@ -1,7 +1,7 @@
 // ft8dec: an FT8/FT4 decoder that speaks the receive side of WSJT-X 3.3's wsjt-codec protocol (doc/codec in WSJT-X):
 // an 8-byte header, then frames on stdin (type byte, 32-bit little-endian length, body; 1 = int16 audio, 2 = JSON
 // control), JSON lines on stdout. Implemented: configure (mode, trperiod, depth, nfa, nfb, rxfreq, tx_audio_offset_hz,
-// mycall, mygrid, his_call, his_grid, qso_progress_state, utc, ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads),
+// mycall, mygrid, his_call, his_grid, qso_progress_state, utc, ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads, multithreaded_ft8),
 // flush, halt; output lines ready, decode, decode_finished, error. Everything else is ignored.
 #include "ft4.h"
 #include "ft8.h"
@@ -87,6 +87,8 @@ struct Session {
     double trperiod = 15;
     dec::Ft8Options opt;
     dec::Station st;
+    int threads = 0;          // ft8_threads: 0 = every core
+    bool multithread = true;  // multithreaded_ft8: off = one thread (the decodes are the same, only slower)
     std::string label = "000000";
     std::vector<float> audio;
     long slot = 0;
@@ -154,7 +156,6 @@ struct Session {
         num("nfb", opt.highHz);
         opt.lowHz = std::max(100, std::min(4800, opt.lowHz));
         opt.highHz = std::max(opt.lowHz + 100, std::min(4900, opt.highHz));
-        opt.threads = std::max(0, std::min(64, opt.threads));
         if (m.count("rxfreq")) { num("rxfreq", st.rxHz); st.txHz = st.rxHz; }
         num("tx_audio_offset_hz", st.txHz);
         txt("mycall", st.myCall);
@@ -165,7 +166,10 @@ struct Session {
         flag("ft8_ap_on", opt.ap);
         flag("ap_cq_only", opt.apCqOnly);
         num("ap_width_hz", opt.apWidthHz);
-        num("ft8_threads", opt.threads);
+        num("ft8_threads", threads);
+        threads = std::max(0, std::min(64, threads));
+        flag("multithreaded_ft8", multithread);
+        opt.threads = multithread ? threads : 1;
         auto it = m.find("utc");
         if (it != m.end()) {
             std::string u;
