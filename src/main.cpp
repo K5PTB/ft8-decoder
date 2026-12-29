@@ -3,6 +3,7 @@
 // control), JSON lines on stdout. Implemented: configure (mode, trperiod, depth, nfa, nfb, rxfreq, tx_audio_offset_hz,
 // mycall, mygrid, his_call, his_grid, qso_progress_state, utc, ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads),
 // flush, halt; output lines ready, decode, decode_finished, error. Everything else is ignored.
+#include "ft4.h"
 #include "ft8.h"
 
 #include <cctype>
@@ -90,6 +91,7 @@ struct Session {
     std::vector<float> audio;
     long slot = 0;
     dec::Ft8Decoder ft8;
+    dec::Ft4Decoder ft4;
 
     size_t periodSamples() const { return size_t(std::lround(trperiod * 12000)); }
 
@@ -108,8 +110,16 @@ struct Session {
                             jstr(label).c_str(), r.snr, r.dt, int(std::lround(r.hz)), jstr(r.message).c_str(), r.ap,
                             r.hardErrors, r.pass);
             }
+        } else if (mode == "FT4") {
+            for (const auto& r : ft4.decode(a.data(), slot, opt, st)) {
+                ++n;
+                std::printf("{\"v\":1,\"t\":\"decode\",\"mode\":\"FT4\",\"time\":%s,\"snr\":%d,\"dt\":%.3f,\"freq\":%d,"
+                            "\"message\":%s,\"ap\":%d,\"hard\":%d,\"pass\":%d}\n",
+                            jstr(label).c_str(), r.snr, r.dt, int(std::lround(r.hz)), jstr(r.message).c_str(), r.ap,
+                            r.hardErrors, r.pass);
+            }
         } else {
-            std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"mode %s is not decoded yet\"}\n", mode.c_str());
+            std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"mode %s is not decoded\"}\n", mode.c_str());
         }
         std::printf("{\"v\":1,\"t\":\"decode_finished\",\"mode\":%s,\"time\":%s,\"decodes\":%d}\n", jstr(mode).c_str(),
                     jstr(label).c_str(), n);
@@ -190,7 +200,7 @@ int main(int argc, char** argv)
         std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"bad session header\"}\n");
         return 1;
     }
-    std::printf("{\"v\":1,\"t\":\"ready\",\"modes\":[\"FT8\"],\"encodes\":[],\"protocol\":1,\"decoder\":\"ft8dec\",\"version\":\"%s\"}\n", FT8DEC_VERSION);
+    std::printf("{\"v\":1,\"t\":\"ready\",\"modes\":[\"FT8\",\"FT4\"],\"encodes\":[],\"protocol\":1,\"decoder\":\"ft8dec\",\"version\":\"%s\"}\n", FT8DEC_VERSION);
     std::fflush(stdout);
     Session s;
     // Experiments: settings from the environment.
