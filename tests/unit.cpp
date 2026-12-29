@@ -133,6 +133,17 @@ int main()
         CHECK(k1 && k2 && dec::noCallKnown(none, b.data()) && !dec::noCallKnown(one, b.data()));
     }
 
+    // 4e. The R-grid form, from the bits: only CALL CALL R GRID, not reports, R reports, RRR, RR73 or 73.
+    for (const char* m : {"K5PTB BM4FKM R RQ99", "K5PTB W9XYZ EM13", "K5PTB W9XYZ R-10", "K5PTB W9XYZ RRR", "K5PTB W9XYZ RR73", "K5PTB W9XYZ 73"}) {
+        const auto q = AetherSDR::ft8Pack77(m);
+        std::array<uint8_t, 77> b{};
+        for (int i = 0; i < 77; ++i) b[i] = uint8_t(q.bits[i]);
+        const bool want = std::string(m) == "K5PTB BM4FKM R RQ99";
+        if (dec::rGridBits(b.data()) != want || dec::rGrid(m) != want) std::printf("R grid wrong for '%s'\n", m);
+        CHECK(q.ok && dec::rGridBits(b.data()) == want && dec::rGrid(m) == want);
+    }
+    std::printf("R grid: ok\n");
+
     // 5. The waveform has unit amplitude in the middle and the right length.
     const int tones[79] = {3, 1, 4, 0, 6, 5, 2};
     const auto w = dec::gfsk(tones, 79, 1920, 2.0, 1500, false);

@@ -1142,19 +1142,14 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
                     }
                 }
         }
-        int fresh = 0;
-        for (const Try& t : tries) {
-            if (!t.ok) continue;
-            // AP for the operator (types 2-6) waits until the strong stations of the first passes are gone: there a
-            // real signal next to one can come out as a reply to you (20 m, 16:20:45: K2CD K7LNY R-11 read as
-            // K5PTB BM4FKM R RQ99). A real reply stays in the audio for the next pass.
-            if (t.ap >= 2 && t.ap <= 6 && (passNo == 1 || passNo == 41 || passNo == 42)) continue;
+        auto accept = [&](const Try& t) {
+            if (t.ap >= 1 && opt.weakCheck && !opt.contest && rGridBits(t.bits.data())) return 0;   // before it is subtracted
             const double snr = take(t.tone, t.f0, t.tstart, sp);
-            if (t.nsync <= 10 && snr < -25) continue;
+            if (t.nsync <= 10 && snr < -25) return 0;
             bool ok = false;
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
-            if (!ok || known(m)) continue;
-            if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
+            if (!ok || known(m)) return 0;
+            if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) return 0;
             sigs.back().bits = t.bits;
             sigs.back().checkable = true;
             Ft8Decode r;
@@ -1168,7 +1163,29 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             r.pass = passNo;
             out.push_back(r);
             remember(m, r.dt, r.hz);
-            ++fresh;
+            return 1;
+        };
+        // AP for the operator (types 2-6) waits until this pass's decodes are subtracted: next to a strong station a
+        // real signal can come out as a reply to you (20 m, 16:20:45: K2CD K7LNY R-11 read as K5PTB BM4FKM R RQ99).
+        // Pass 1 tries those candidates again on the audio without its other decodes; the gated passes leave them to
+        // pass 1.
+        int fresh = 0;
+        std::vector<size_t> later;
+        for (size_t i = 0; i < tries.size(); ++i) {
+            const Try& t = tries[i];
+            if (!t.ok) continue;
+            if (t.ap >= 2 && t.ap <= 6 && (passNo == 1 || passNo == 41 || passNo == 42)) {
+                if (passNo == 1) later.push_back(i);
+                continue;
+            }
+            fresh += accept(t);
+        }
+        if (!later.empty()) {
+            const Big again(dd.data());
+            std::vector<Try> redo(later.size());
+            parallel(int(later.size()), threads, [&](int k) { redo[k] = ft8b(again, cands[later[k]], imetric, ctx); });
+            for (const Try& t : redo)
+                if (t.ok) fresh += accept(t);
         }
         return fresh;
     };

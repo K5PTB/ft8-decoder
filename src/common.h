@@ -113,6 +113,15 @@ inline bool rGrid(const std::string& m)
     return w.size() == 4 && w[2] == "R" && isGrid4(w[3]);
 }
 
+// The same from the 77 bits, before anything is subtracted: i3 1 or 2, ir set, and igrid4 a grid (below 32400).
+inline bool rGridBits(const uint8_t* b)
+{
+    const int i3 = b[74] * 4 + b[75] * 2 + b[76];
+    int g = 0;
+    for (int i = 59; i < 74; ++i) g = 2 * g + b[i];
+    return (i3 == 1 || i3 == 2) && b[58] == 1 && g < 32400;
+}
+
 // An EU VHF contest message (i3 5) whose calls are both unknown hashes: nobody can be named in it, and off that
 // contest it is almost always a false decode.
 inline bool noCallKnown(const std::string& m, const uint8_t* bits)
