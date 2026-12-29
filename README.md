@@ -31,7 +31,14 @@ Added, each measured on the bench (FT8 unless noted):
 | Carriers | steady carriers (a spike 20 dB over its +-4 Hz) are taken out first | +2 per ten 40 m slots |
 | 15 s symbols | FT8 symbols are read to 15 s (jt9: 14.06 s), so late stations keep their last sync block | |
 | Plausibility | weak decodes must be messages people send at that level: no rare types (contest, Fox, WSPR, telemetry) below -10 dB unless that activity is set, no "R grid", no call starting with 0 or 1 below -18 dB | false decodes 10 -> 2 on the synthetic sets |
+| Reported SNR | measured against the noise left once every decode is subtracted (each bin's mean over the slot, then the 30% point within 300 Hz, as jt9's baseline), less the noise the smoothed fit lets through; the decoder's gates keep their own estimate, so the decodes do not change | signals added to real recordings read as beta14 reads them; crowds read the true SNR from -20 to +26 dB (before: weak signals 5-9 dB high, strong ones in crowds up to 10 dB low) |
+| Plausibility at the reported SNR | the check above runs again at the end of the slot on the reported SNR; an EU VHF message with neither call known is rejected unless contest is set | two false `<...> <...> R 581040 AB25UA`-type decodes on 40 m gone |
+| AP for the operator | an AP decode of types 2-6 that lies within 3 Hz and 0.3 s of another decode is dropped | the one false decode naming K5PTB on the recordings gone; four real weak decodes jt9's weak-sync rule would have cost are kept |
 | FT4 | WS 3.2.1's two extra metrics and later start times, plus all of the above that applies | finds all jt9 3.0.2 and WS 3.2.1 find on the FT4 recordings |
+
+Ported from WSJT-X and missing until 2026-12-29: My Call and the DX call in the hash table (packjt77's mycall13 and
+dxcall13: a station with a portable call answering you was shown as `<...>`), and a7 for CQ calls (genft8's all-zero
+codeword is the decoy a CQ must beat; without it a7 never decoded a CQ). See `notes/hashed-calls.md`.
 
 Tried and left off: a faster-following subtraction for strong signals (worse on real recordings), ordered statistics with
 triple flips (+0.02 dB). Near the threshold most missed signals had a well-synced candidate and still failed, so neither
