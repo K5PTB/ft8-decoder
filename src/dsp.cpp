@@ -43,12 +43,23 @@ void fftr(const float* in, size_t n, cf* out)
 std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0, bool ft4, int fs)
 {
     const int n = nsps;
-    const double k = M_PI * std::sqrt(2.0 / std::log(2.0)) * bt;
-    std::vector<double> p(3 * n);
-    for (int i = 0; i < 3 * n; ++i) {
-        const double x = (i - 1.5 * n) / n;
-        p[i] = 0.5 * (std::erf(k * (x + 0.5)) - std::erf(k * (x - 0.5)));
+    static std::mutex m;
+    static std::map<std::pair<int, double>, std::vector<double>> cache;   // the pulse, per symbol length and BT
+    const std::vector<double>* pp;
+    {
+        std::lock_guard<std::mutex> g(m);
+        auto& v = cache[{n, bt}];
+        if (v.empty()) {
+            const double k = M_PI * std::sqrt(2.0 / std::log(2.0)) * bt;
+            v.resize(3 * n);
+            for (int i = 0; i < 3 * n; ++i) {
+                const double x = (i - 1.5 * n) / n;
+                v[i] = 0.5 * (std::erf(k * (x + 0.5)) - std::erf(k * (x - 0.5)));
+            }
+        }
+        pp = &v;
     }
+    const std::vector<double>& p = *pp;
     std::vector<double> d(size_t(nsym + 2) * n, 0.0);
     for (int s = 0; s < nsym; ++s)
         for (int j = 0; j < 3 * n; ++j) d[size_t(s) * n + j] += p[j] * tones[s];
@@ -69,9 +80,10 @@ std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0,
     double ph = 0;
     const double two = 2 * M_PI / fs;
     for (size_t i = 0; i < len; ++i) {
-        w[i] = cf(float(std::cos(ph)), float(std::sin(ph)));
+        const float pf = float(ph);
+        w[i] = cf(std::cos(pf), std::sin(pf));
         ph += two * (f0 + d[off + i] * fs / n);
-        if (ph > 1e4) ph = std::fmod(ph, 2 * M_PI);
+        if (ph > 2 * M_PI) ph -= 2 * M_PI * std::floor(ph / (2 * M_PI));
     }
     for (int i = 0; i < r; ++i) {
         const float a = float(0.5 * (1 - std::cos(M_PI * i / r)));
@@ -79,6 +91,58 @@ std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0,
         w[len - 1 - i] *= a;
     }
     return w;
+}
+
+double lpfSubtract(float* dd, int nmax, const std::vector<cf>& ref, int nstart, int nfilt, std::vector<float>* model,
+                   int powFrom, int powTo)
+{
+    constexpr int D = 60;
+    const int n = int(ref.size()), nb = (n + D - 1) / D;
+    std::vector<cf> b(nb, cf(0, 0));
+    std::vector<int> cnt(nb, 0);
+    for (int i = 0; i < n; ++i) {
+        const int j = nstart + i;
+        if (j < 0 || j >= nmax) continue;
+        b[i / D] += dd[j] * std::conj(ref[i]);
+        ++cnt[i / D];
+    }
+    for (int k = 0; k < nb; ++k)
+        if (cnt[k]) b[k] /= float(cnt[k]);
+    // the window, in blocks
+    const double hw = nfilt / 2.0 / D;
+    const int h = int(std::floor(hw));
+    std::vector<double> win(2 * h + 1);
+    for (int j = -h; j <= h; ++j) win[j + h] = std::pow(std::cos(M_PI * j / (2 * hw)), 2);
+    std::vector<cf> f(nb, cf(0, 0));
+    for (int k = 0; k < nb; ++k) {
+        std::complex<double> a(0, 0);
+        double w = 0;
+        for (int j = -h; j <= h; ++j) {
+            const int m = k + j;
+            if (m < 0 || m >= nb || !cnt[m]) continue;
+            a += std::complex<double>(b[m]) * win[j + h];
+            w += win[j + h];
+        }
+        f[k] = w > 0 ? cf(a / w) : cf(0, 0);   // dividing by the weight inside: the end correction
+    }
+    if (model) model->assign(n, 0.f);
+    double p = 0;
+    int np = 0;
+    for (int i = 0; i < n; ++i) {
+        const int j = nstart + i;
+        if (j < 0 || j >= nmax) continue;
+        const double x = (i - (D - 1) / 2.0) / D;
+        int k0 = int(std::floor(x));
+        double t = x - k0;
+        if (k0 < 0) { k0 = 0; t = 0; }
+        if (k0 >= nb - 1) { k0 = nb - 1; t = 0; }
+        const cf a = k0 + 1 < nb ? f[k0] * float(1 - t) + f[k0 + 1] * float(t) : f[k0];
+        const float y = 2.f * (a * ref[i]).real();
+        dd[j] -= y;
+        if (model) (*model)[i] = y;
+        if (i >= powFrom && i < powTo) { p += std::norm(a); ++np; }
+    }
+    return np ? 2 * p / np : 0;
 }
 
 }  // namespace dec

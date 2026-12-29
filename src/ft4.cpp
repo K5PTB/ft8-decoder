@@ -357,10 +357,21 @@ void fit4(const cf* cb, const std::array<int, NN>& tone, int ibest, double f1, d
     fftc(R.data(), NF, true);
     std::vector<cf> rs(NF);
     auto score = [&](double tau, double df) {
-        for (int k = 0; k < NF; ++k) {
-            const int kk = k < NF / 2 ? k : k - NF;
-            const double ph = -2 * M_PI * kk * tau / NF;
-            rs[k] = R[k] * cf(float(std::cos(ph)), float(std::sin(ph)));
+        {   // the delay as a phase ramp; the rotation by recurrence, renormalized now and then
+            const double w = -2 * M_PI * tau / NF;
+            const std::complex<double> st(std::cos(w), std::sin(w));
+            std::complex<double> r(1, 0);
+            for (int k = 0; k < NF / 2; ++k) {
+                rs[k] = R[k] * cf(float(r.real()), float(r.imag()));
+                r *= st;
+                if ((k & 511) == 511) r /= std::abs(r);
+            }
+            r = std::complex<double>(std::cos(w * -NF / 2), std::sin(w * -NF / 2));
+            for (int k = NF / 2; k < NF; ++k) {
+                rs[k] = R[k] * cf(float(r.real()), float(r.imag()));
+                r *= st;
+                if ((k & 511) == 511) r /= std::abs(r);
+            }
         }
         fftc(rs.data(), NF, false);
         double s = 0;
@@ -396,26 +407,6 @@ void fit4(const cf* cb, const std::array<int, NN>& tone, int ibest, double f1, d
     f0 = std::lround(f1 / (12000.0 / NMAX)) * (12000.0 / NMAX) + df;
 }
 
-struct Filter4 {
-    int nfilt;
-    std::vector<cf> w;
-    std::vector<float> endc;
-    explicit Filter4(int n) : nfilt(n), w(NMAX, cf(0, 0)), endc(n / 2 + 1)
-    {
-        std::vector<double> win(n + 1);
-        double sum = 0;
-        for (int j = -n / 2; j <= n / 2; ++j) sum += win[j + n / 2] = std::pow(std::cos(M_PI * j / n), 2);
-        for (int j = -n / 2; j <= n / 2; ++j) w[(j + NMAX) % NMAX] = cf(float(win[j + n / 2] / sum), 0);
-        fftc(w.data(), NMAX, true);
-        for (auto& v : w) v /= float(NMAX);
-        for (int i = 0; i <= n / 2; ++i) {
-            double s = 0;
-            for (int m = i; m <= n / 2; ++m) s += win[m + n / 2];
-            endc[i] = float(1.0 / (1.0 - s / sum));
-        }
-    }
-};
-
 struct Model4 {
     int nstart = 0;
     std::vector<float> y;
@@ -423,33 +414,9 @@ struct Model4 {
 
 double subtract4(float* dd, const std::array<int, NN>& tone, double f0, int nstart, int nfilt, Model4* model)
 {
-    static const Filter4 f1400(1400), f700(700);
-    const Filter4& f = nfilt <= 700 ? f700 : f1400;
     const std::vector<cf> ref = gfsk(tone.data(), NN, NSPS, 1.0, f0, true);
-    std::vector<cf> c(NMAX, cf(0, 0));
-    for (int i = 0; i < NFRAME; ++i) {
-        const int j = nstart + i;
-        if (j >= 0 && j < NMAX) c[i] = dd[j] * std::conj(ref[i]);
-    }
-    fftc(c.data(), NMAX, true);
-    for (int i = 0; i < NMAX; ++i) c[i] *= f.w[i];
-    fftc(c.data(), NMAX, false);
-    for (int i = 0; i <= f.nfilt / 2; ++i) {
-        c[i] *= f.endc[i];
-        c[NFRAME - 1 - i] *= f.endc[i];
-    }
-    if (model) { model->nstart = nstart; model->y.assign(NFRAME, 0.f); }
-    double p = 0;
-    int n = 0;
-    for (int i = 0; i < NFRAME; ++i) {
-        const int j = nstart + i;
-        if (j < 0 || j >= NMAX) continue;
-        const float y = 2.f * (c[i] * ref[i]).real();
-        dd[j] -= y;
-        if (model) model->y[i] = y;
-        if (i >= NSPS && i < NFRAME - NSPS) { p += std::norm(c[i]); ++n; }
-    }
-    return n ? 2 * p / n : 0;
+    if (model) model->nstart = nstart;
+    return lpfSubtract(dd, NMAX, ref, nstart, nfilt, model ? &model->y : nullptr, NSPS, NFRAME - NSPS);
 }
 
 // ---- one candidate (ft4_decode.f90) ---------------------------------------------------------------------------------

@@ -296,10 +296,21 @@ void fitSignal(const cf* cd0, const std::array<int, NN>& tone, int ibest, double
     fftc(R.data(), NF, true);
     std::vector<cf> rs(NF);
     auto score = [&](double tau, double df) {
-        for (int k = 0; k < NF; ++k) {
-            const int kk = k < NF / 2 ? k : k - NF;
-            const double ph = -2 * M_PI * kk * tau / NF;
-            rs[k] = R[k] * cf(float(std::cos(ph)), float(std::sin(ph)));
+        {   // the delay as a phase ramp; the rotation by recurrence, renormalized now and then
+            const double w = -2 * M_PI * tau / NF;
+            const std::complex<double> st(std::cos(w), std::sin(w));
+            std::complex<double> r(1, 0);
+            for (int k = 0; k < NF / 2; ++k) {
+                rs[k] = R[k] * cf(float(r.real()), float(r.imag()));
+                r *= st;
+                if ((k & 511) == 511) r /= std::abs(r);
+            }
+            r = std::complex<double>(std::cos(w * -NF / 2), std::sin(w * -NF / 2));
+            for (int k = NF / 2; k < NF; ++k) {
+                rs[k] = R[k] * cf(float(r.real()), float(r.imag()));
+                r *= st;
+                if ((k & 511) == 511) r /= std::abs(r);
+            }
         }
         fftc(rs.data(), NF, false);
         double s = 0;
@@ -580,36 +591,6 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
 
 // ---- subtraction (subtractft8.f90) ----------------------------------------------------------------------------------
 
-struct SubFilter {
-    static constexpr int NF = NMAX;
-    int nfilt;
-    std::vector<cf> w;
-    std::vector<float> endc;
-    explicit SubFilter(int n) : nfilt(n), w(NF, cf(0, 0)), endc(n / 2 + 1)
-    {
-        std::vector<double> win(nfilt + 1);
-        double sum = 0;
-        for (int j = -nfilt / 2; j <= nfilt / 2; ++j) {
-            win[j + nfilt / 2] = std::pow(std::cos(M_PI * j / nfilt), 2);
-            sum += win[j + nfilt / 2];
-        }
-        for (int j = -nfilt / 2; j <= nfilt / 2; ++j) w[(j + NF) % NF] = cf(float(win[j + nfilt / 2] / sum), 0);
-        fftc(w.data(), NF, true);
-        for (auto& v : w) v /= float(NF);
-        for (int i = 0; i <= nfilt / 2; ++i) {
-            double s = 0;
-            for (int m = i; m <= nfilt / 2; ++m) s += win[m + nfilt / 2];
-            endc[i] = float(1.0 / (1.0 - s / sum));
-        }
-    }
-};
-
-const SubFilter& subFilter(int nfilt)
-{
-    static const SubFilter f4000(4000), f2000(2000), f1000(1000);
-    return nfilt <= 1000 ? f1000 : nfilt <= 2000 ? f2000 : f4000;
-}
-
 // One subtracted signal: what was taken out of the audio, so that it can be put back and fitted again.
 struct Model {
     int nstart = 0;
@@ -620,36 +601,9 @@ struct Model {
 // times the conjugate reference, smoothed over nfilt samples (jt9: 4000). Returns its power (input units).
 double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstart, int nfilt = 4000, Model* model = nullptr)
 {
-    const SubFilter& f = subFilter(nfilt);
     const std::vector<cf> ref = gfsk(tone.data(), NN, NSPS, 2.0, f0, false);
-    std::vector<cf> c(NMAX, cf(0, 0));
-    for (int i = 0; i < NFRAME; ++i) {
-        const int j = nstart + i;
-        if (j >= 0 && j < NMAX) c[i] = dd[j] * std::conj(ref[i]);
-    }
-    fftc(c.data(), NMAX, true);
-    for (int i = 0; i < NMAX; ++i) c[i] *= f.w[i];
-    fftc(c.data(), NMAX, false);
-    for (int i = 0; i <= f.nfilt / 2; ++i) {
-        c[i] *= f.endc[i];
-        c[NFRAME - 1 - i] *= f.endc[i];
-    }
-    if (model) {
-        model->nstart = nstart;
-        model->y.assign(NFRAME, 0.f);
-    }
-    double p = 0;
-    int n = 0;
-    for (int i = 0; i < NFRAME; ++i) {
-        const int j = nstart + i;
-        if (j < 0 || j >= NMAX) continue;
-        const float y = 2.f * (c[i] * ref[i]).real();
-        dd[j] -= y;
-        if (model) model->y[i] = y;
-        p += std::norm(c[i]);
-        ++n;
-    }
-    return n ? 2 * p / n : 0;
+    if (model) model->nstart = nstart;
+    return lpfSubtract(dd, NMAX, ref, nstart, nfilt, model ? &model->y : nullptr, 0, NFRAME);
 }
 
 void putBack(float* dd, const Model& m)
