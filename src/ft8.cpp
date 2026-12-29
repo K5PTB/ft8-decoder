@@ -1356,10 +1356,26 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             r.snr = std::max(r.ap == 8 ? -30 : -25, nint(snr));
             // The plausibility check again, now that the SNR is right (the decoder's own estimate reads high in band
             // noise, which let rare message types through), and an EU VHF contest message with neither call known
+            const std::string was = r.message;
             if (g->checkable && opt.weakCheck &&
                 ((snr < -10 && !plausibleWeak(r.message, g->bits.data(), opt.contest, opt.hound, snr)) ||
                  (!opt.contest && noCallKnown(r.message, g->bits.data()))))
                 r.message.clear();
+            if (std::getenv("FT8DEC_DEBUG"))
+                std::fprintf(stderr, "report %s: %.1f dB%s\n", was.c_str(), snr, r.message.empty() ? " (dropped)" : "");
+        }
+        // An AP decode that assumed the message is for the operator (types 2-6), lying on a signal something else
+        // decoded (within 3 Hz and 0.3 s), is a false one: the other decode explains that signal.
+        for (Ft8Decode& r : out) {
+            if (r.ap < 2 || r.ap > 6 || r.message.empty()) continue;
+            for (const Ft8Decode& x : out)
+                if (&x != &r && !x.message.empty() && (x.ap < 2 || x.ap > 6) && std::fabs(x.hz - r.hz) <= 3 &&
+                    std::fabs(x.dt - r.dt) <= 0.3f) {
+                    if (std::getenv("FT8DEC_DEBUG"))
+                        std::fprintf(stderr, "dropped %s: on the signal of %s\n", r.message.c_str(), x.message.c_str());
+                    r.message.clear();
+                    break;
+                }
         }
         for (const Ft8Decode& r : out)
             if (r.message.empty())

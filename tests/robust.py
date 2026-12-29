@@ -32,4 +32,17 @@ one, every = run(multithreaded_ft8=False), run(multithreaded_ft8=True, ft8_threa
 same = one == every and len(one) > 0
 print(f"{'ok  ' if same else 'FAIL'} one thread and all threads: {len(one)} and {len(every)} decodes, {'the same' if one == every else 'different'}")
 bad += not same
+# Regressions on Paul's 40 m recordings (AGC medium), where every decode naming K5PTB is false: he was not transmitting.
+def replay(names):
+    d = os.path.expanduser("~/ft8-bench/recordings/40m-agcmed/")
+    data = H + cfg(mode="FT8", depth=3, nfa=200, nfb=3000, mycall="K5PTB", mygrid="EM13", ft8_ap_on=True)
+    for n in names: data += cfg(utc=n) + fr(1, wave.open(f"{d}261229_{n}.wav").readframes(180000))
+    out = [json.loads(l) for l in subprocess.run([P], input=data, capture_output=True, timeout=300).stdout.decode().splitlines()]
+    return {(l["time"], l["message"]) for l in out if l["t"] == "decode"}
+got = replay(["011415", "011430", "011445", "011500"]) | replay(["011915", "011930", "011945", "012000", "012015", "012030", "012045"])
+for what, ok in [("a7 decodes a CQ: CQ W6ING FM07 at 011500", ("011500", "CQ W6ING FM07") in got),
+                 ("a7 decodes a CQ: CQ VE3MVW FN03 at 012045", ("012045", "CQ VE3MVW FN03") in got),
+                 ("no false AP decode naming K5PTB", not any("K5PTB" in m for _, m in got))]:
+    print(f"{'ok  ' if ok else 'FAIL'} {what}")
+    bad += not ok
 sys.exit(1 if bad else 0)
