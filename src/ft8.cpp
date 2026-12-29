@@ -496,7 +496,79 @@ Front frontEnd(const Big& big, double hz, double dt)
 
 struct Metrics {
     std::array<float, 174> a{}, b{}, c{}, d{}, e{};   // LLRs: 1, 2 and 3 symbols at a time, 1 normalized, best of 1-3
+    std::array<float, 174> f{}, g{};                  // likelihoods with the signal's own level: 1 and 3 symbols at a time
 };
+
+double logI0(double x)
+{
+    x = std::fabs(x);
+    if (x < 3.75) {
+        const double y = (x / 3.75) * (x / 3.75);
+        return std::log(1.0 + y * (3.5156229 + y * (3.0899424 + y * (1.2067492 + y * (0.2659732 + y * (0.360768e-1 + y * 0.45813e-2))))));
+    }
+    const double y = 3.75 / x;
+    return x - 0.5 * std::log(x) +
+           std::log(0.39894228 + y * (0.1328592e-1 + y * (0.225319e-2 + y * (-0.157565e-2 + y * (0.916281e-2 + y * (-0.2057706e-1 +
+                    y * (0.2635537e-1 + y * (-0.1647633e-1 + y * 0.392377e-2))))))));
+}
+
+// Beyond WSJT-X: noncoherent likelihoods. Each tone hypothesis scores log I0(2 A |r| / s2), with s2 the noise power per tone
+// and A the signal's amplitude near this symbol (a running median of the strongest tones), so that a fade lowers the
+// confidence of the symbols in it instead of all of them. Bit LLRs by log-sum-exp over the hypotheses.
+void likelihoods(const Front& F, Metrics& M)
+{
+    const auto& cs = F.cs;
+    std::vector<float> others, mx(NN);
+    for (int k = 0; k < NN; ++k) {
+        std::array<float, 8> p;
+        for (int t = 0; t < 8; ++t) p[t] = std::norm(cs[k][t]);
+        std::sort(p.begin(), p.end());
+        mx[k] = std::sqrt(p[7]);
+        for (int t = 0; t < 7; ++t) others.push_back(p[t]);
+    }
+    std::nth_element(others.begin(), others.begin() + others.size() / 2, others.end());
+    const double s2 = std::max(1e-20, double(others[others.size() / 2]) / std::log(2.0) * 1.15);
+    std::vector<double> A(NN);
+    for (int k = 0; k < NN; ++k) {
+        std::vector<float> w;
+        for (int j = std::max(0, k - 4); j <= std::min(NN - 1, k + 4); ++j) w.push_back(mx[j]);
+        std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+        const double a2 = double(w[w.size() / 2]) * w[w.size() / 2] - s2;
+        A[k] = std::sqrt(std::max(a2, 0.05 * s2));
+    }
+    auto lse = [](double a, double b) { return a > b ? a + std::log1p(std::exp(b - a)) : b + std::log1p(std::exp(a - b)); };
+    for (int nsym : {1, 3}) {
+        auto& out = nsym == 1 ? M.f : M.g;
+        const int nt = 1 << (3 * nsym), nb = 3 * nsym;
+        std::vector<double> L(nt);
+        for (int ihalf = 0; ihalf < 2; ++ihalf)
+            for (int k = 0; k < 29; k += nsym) {
+                const int ks = (ihalf == 0 ? k + 7 : k + 43);
+                double amp = 0;
+                for (int j = 0; j < nsym; ++j) amp += A[std::min(ks + j, NN - 1)];
+                amp /= nsym;
+                for (int i = 0; i < nt; ++i) {
+                    cf z(0, 0);
+                    for (int j = 0; j < nsym; ++j) {
+                        const int sh = 3 * (nsym - 1 - j);
+                        z += cs[std::min(ks + j, NN - 1)][gray[(i >> sh) & 7]];
+                    }
+                    L[i] = logI0(2 * amp * std::abs(z) / s2);
+                }
+                for (int ib = 0; ib < nb; ++ib) {
+                    const int pos = 3 * k + ihalf * 87 + ib;
+                    if (pos >= 174 || (ihalf == 0 && pos >= 87)) continue;
+                    const int bit = nb - 1 - ib;
+                    double l1 = -1e300, l0 = -1e300;
+                    for (int i = 0; i < nt; ++i) {
+                        if ((i >> bit) & 1) l1 = lse(l1, L[i]);
+                        else l0 = lse(l0, L[i]);
+                    }
+                    out[pos] = float(std::clamp(l1 - l0, -25.0, 25.0));
+                }
+            }
+    }
+}
 
 Metrics metrics(const Front& F, int imetric)
 {
@@ -549,6 +621,7 @@ Metrics metrics(const Front& F, int imetric)
         normalize(*m);
         for (float& v : *m) v *= 2.83f;
     }
+    if (imetric == 1) likelihoods(F, M);
     return M;
 }
 
@@ -559,6 +632,7 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
     const Front F = frontEnd(big, cand.hz, cand.dt);
     const double f1 = F.f1;
     const int ibest = F.ibest, nsync = F.nsync;
+    r.nsync = nsync;
     int syncmin = imetric == 2 ? 7 : 6;
     if (opt.depth <= 2) syncmin = 8;
     if (nsync <= syncmin) return r;
@@ -574,6 +648,10 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
         bool ack;
     };
     std::vector<Pass> passes = {{&ma, 0, false}, {&mb, 0, false}, {&mc, 0, false}, {&md, 0, false}, {&me, 0, false}};
+    if (opt.likelihoods && imetric == 1) {
+        passes.push_back({&M.f, 0, false});
+        passes.push_back({&M.g, 0, false});
+    }
     for (int ip = 6; ip <= npasses; ++ip) {
         const int type = opt.apCqOnly ? 1 : kApTypes[prog][(ip - 4) / 2 - 1];
         passes.push_back({(ip - 5) % 2 == 1 ? &ma : &mc, type, false});
@@ -772,6 +850,39 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         const Big big(dd.data());
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
+        if (const char* tr = std::getenv("FT8DEC_TRACE")) {   // "hz,dt": what happened near there
+            const double th = std::atof(tr), td = std::atof(std::strchr(tr, ',') ? std::strchr(tr, ',') + 1 : "0");
+            std::fprintf(stderr, "pass %d: %zu candidates\n", passNo, cands.size());
+            for (size_t i = 0; i < cands.size(); ++i)
+                if (std::fabs(cands[i].hz - th) < 8 && std::fabs(cands[i].dt + 0.04 - td) < 0.3)
+                {
+                    std::fprintf(stderr, "  cand %zu/%zu hz %.1f dt %.2f sync %.2f -> %s nsync %d\n", i, cands.size(), cands[i].hz,
+                                 cands[i].dt, cands[i].sync, tries[i].ok ? "decoded" : "no", tries[i].nsync);
+                    if (const char* truth = std::getenv("FT8DEC_TRUTH")) {   // which symbols are wrong, and how strong each is
+                        const auto pk = AetherSDR::ft8Pack77(truth);
+                        std::array<uint8_t, 77> b{};
+                        for (int k = 0; k < 77; ++k) b[k] = uint8_t(pk.bits[k]);
+                        const auto tone = tonesOf(b.data());
+                        const Front F = frontEnd(big, cands[i].hz, cands[i].dt);
+                        std::string row;
+                        for (int k = 0; k < NN; ++k) {
+                            int best = 0;
+                            for (int t = 1; t < 8; ++t)
+                                if (std::abs(F.cs[k][t]) > std::abs(F.cs[k][best])) best = t;
+                            row += best == tone[k] ? '.' : 'x';
+                        }
+                        std::string pw;
+                        for (int k = 0; k < NN; ++k) {
+                            float sig = std::norm(F.cs[k][tone[k]]), oth = 0;
+                            for (int t = 0; t < 8; ++t)
+                                if (t != tone[k]) oth += std::norm(F.cs[k][t]) / 7;
+                            const float r = 10 * std::log10((sig + 1e-12f) / (oth + 1e-12f));
+                            pw += r > 10 ? '#' : r > 5 ? '+' : r > 0 ? '-' : ' ';
+                        }
+                        std::fprintf(stderr, "    f1 %.2f ibest %d\n    wrong: %s\n    s/o:   %s\n", F.f1, F.ibest, row.c_str(), pw.c_str());
+                    }
+                }
+        }
         int fresh = 0;
         for (const Try& t : tries) {
             if (!t.ok) continue;

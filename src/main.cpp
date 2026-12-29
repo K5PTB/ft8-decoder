@@ -213,6 +213,7 @@ int main(int argc, char** argv)
     if (const char* e = std::getenv("FT8DEC_REFINE")) s.opt.refine = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_A7")) s.opt.a7 = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_CARRIERS")) s.opt.carriers = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_LIKELIHOODS")) s.opt.likelihoods = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_BOTH_RR73")) s.opt.bothRr73 = std::atoi(e) != 0;
     std::vector<char> body;
     for (;;) {
