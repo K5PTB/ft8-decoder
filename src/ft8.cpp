@@ -1048,7 +1048,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         Sig g{tone, f0, nint(tstart * 12000), 0, {}};
         const double p = subtract(dd.data(), tone, f0, g.nstart, 4000, opt.refine ? &g.model : nullptr);
         const int bin = std::clamp(nint((f0 + 22) / kDf) - 1, 0, NH1 - 1);
-        g.snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
+        g.snr = 10 * std::log10(std::max(p, 1e-12) / (std::max(sp.noise[bin], 1e-12f) * 2500.0 / 6000.0));
         sigs.push_back(std::move(g));
         return sigs.back().snr;
     };
@@ -1067,8 +1067,9 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             std::fill(gated.begin(), gated.begin() - gate, 0.f);
         }
         const float* src = gate != 0 ? gated.data() : dd.data();
-        const Spectrum sp = spectrum(src);
-        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
+        const Spectrum spg = spectrum(src);
+        const std::vector<Cand> cands = candidates(spg, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
+        const Spectrum sp = gate != 0 ? spectrum(dd.data()) : spg;   // the noise for SNRs: from the whole slot
         const Big big(src);
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
