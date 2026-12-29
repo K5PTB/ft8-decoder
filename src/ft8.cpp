@@ -1167,21 +1167,27 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         };
         // AP for the operator (types 2-6) waits until this pass's decodes are subtracted: next to a strong station a
         // real signal can come out as a reply to you (20 m, 16:20:45: K2CD K7LNY R-11 read as K5PTB BM4FKM R RQ99).
-        // Pass 1 tries those candidates again on the audio without its other decodes; the gated passes leave them to
-        // pass 1.
+        // The pass tries those candidates again on its audio without its other decodes, with the same metric.
         int fresh = 0;
         std::vector<size_t> later;
         for (size_t i = 0; i < tries.size(); ++i) {
             const Try& t = tries[i];
             if (!t.ok) continue;
             if (t.ap >= 2 && t.ap <= 6 && (passNo == 1 || passNo == 41 || passNo == 42)) {
-                if (passNo == 1) later.push_back(i);
+                later.push_back(i);
                 continue;
             }
             fresh += accept(t);
         }
         if (!later.empty()) {
-            const Big again(dd.data());
+            if (gate > 0) {
+                gated = dd;
+                std::fill(gated.begin() + gate, gated.end(), 0.f);
+            } else if (gate < 0) {
+                gated = dd;
+                std::fill(gated.begin(), gated.begin() - gate, 0.f);
+            }
+            const Big again(gate != 0 ? gated.data() : dd.data());
             std::vector<Try> redo(later.size());
             parallel(int(later.size()), threads, [&](int k) { redo[k] = ft8b(again, cands[later[k]], imetric, ctx); });
             for (const Try& t : redo)
