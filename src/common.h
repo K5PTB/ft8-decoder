@@ -105,6 +105,14 @@ inline bool plausibleWeak(const std::string& m, const uint8_t* bits, bool contes
     return true;
 }
 
+// An EU VHF contest message (i3 5) whose calls are both unknown hashes: nobody can be named in it, and off that
+// contest it is almost always a false decode.
+inline bool noCallKnown(const std::string& m, const uint8_t* bits)
+{
+    const int i3 = bits[74] * 4 + bits[75] * 2 + bits[76];
+    return i3 == 5 && m.compare(0, 11, "<...> <...>") == 0;
+}
+
 struct A7Message {
     std::string text;
     std::array<uint8_t, 77> bits;   // as the sender packs them (FT4: before scrambling)

@@ -1070,6 +1070,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         double snr;
         Model model;
         double power = 0;   // fitted signal power, per input sample
+        std::array<uint8_t, 77> bits{};
+        bool checkable = false;   // a free decode (not a7 or a8): held to plausibleWeak again at the reported SNR
     };
     std::vector<Sig> sigs;   // everything subtracted, duplicates included
     const float syncmin = opt.depth <= 2 ? 2.1f : 1.3f;
@@ -1149,6 +1151,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
             if (!ok || known(m)) continue;
             if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
+            sigs.back().bits = t.bits;
+            sigs.back().checkable = true;
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
@@ -1255,6 +1259,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
             if (!ok || known(m)) continue;
             if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
+            sigs.back().bits = t.bits;
+            sigs.back().checkable = true;
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
@@ -1286,6 +1292,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
                 const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
                 if (!ok || known(m)) continue;
                 if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
+                sigs.back().bits = t.bits;
+                sigs.back().checkable = true;
                 Ft8Decode r;
                 r.message = m;
                 r.snr = std::max(-25, nint(snr));
@@ -1346,7 +1354,17 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             const double ratio = g->power / (std::max(noise[bin], 1e-12f) * 2500.0 / 6000.0) - fitNoise;
             const double snr = 10 * std::log10(std::max(ratio, 1e-3));
             r.snr = std::max(r.ap == 8 ? -30 : -25, nint(snr));
+            // The plausibility check again, now that the SNR is right (the decoder's own estimate reads high in band
+            // noise, which let rare message types through), and an EU VHF contest message with neither call known
+            if (g->checkable && opt.weakCheck &&
+                ((snr < -10 && !plausibleWeak(r.message, g->bits.data(), opt.contest, opt.hound, snr)) ||
+                 (!opt.contest && noCallKnown(r.message, g->bits.data()))))
+                r.message.clear();
         }
+        for (const Ft8Decode& r : out)
+            if (r.message.empty())
+                now.erase(std::remove_if(now.begin(), now.end(), [&](const A7Entry& e) { return e.hz == r.hz && e.dt == r.dt; }), now.end());
+        out.erase(std::remove_if(out.begin(), out.end(), [](const Ft8Decode& r) { return r.message.empty(); }), out.end());
     }
     d->a7[seq] = now;
     d->a7Slot[seq] = slot;

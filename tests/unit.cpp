@@ -6,6 +6,7 @@
 #include "ldpc.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -116,6 +117,20 @@ int main()
         }
         std::printf("a7 for a CQ: %zu hypotheses, %d all-zero, %d the CQ\n", h.size(), zero, cq);
         CHECK(h.size() >= 2 && zero == 1 && cq == 1);
+    }
+
+    // 4d. An EU VHF contest message with neither call known names nobody: rejected off that contest.
+    {
+        const auto q = AetherSDR::ft8Pack77("<PA3XYZ> <G4ABC/P> R 590003 IO91NP");
+        CHECK(q.ok && q.i3 == 5);
+        std::array<uint8_t, 77> b{};
+        for (int i = 0; i < 77; ++i) b[i] = uint8_t(q.bits[i]);
+        AetherSDR::Ft8HashBook fresh, knows;
+        AetherSDR::ft8RememberCall(knows, "PA3XYZ");
+        bool k1 = false, k2 = false;
+        const std::string none = AetherSDR::ft8Unpack77(fresh, q.bits, k1), one = AetherSDR::ft8Unpack77(knows, q.bits, k2);
+        std::printf("EU VHF: '%s' / '%s'\n", none.c_str(), one.c_str());
+        CHECK(k1 && k2 && dec::noCallKnown(none, b.data()) && !dec::noCallKnown(one, b.data()));
     }
 
     // 5. The waveform has unit amplitude in the middle and the right length.
