@@ -3,6 +3,7 @@
 #include "ft8.h"
 
 #include "Ft8Pack77.h"
+#include "common.h"
 #include "dsp.h"
 
 #include <algorithm>
@@ -659,93 +660,6 @@ void putBack(float* dd, const Model& m)
     }
 }
 
-template <class F>
-void parallel(int n, int threads, F&& fn)
-{
-    if (threads <= 1 || n < 2) {
-        for (int i = 0; i < n; ++i) fn(i);
-        return;
-    }
-    std::atomic<int> next{0};
-    std::vector<std::thread> pool;
-    for (int t = 0; t < std::min(threads, n); ++t)
-        pool.emplace_back([&] {
-            for (int i; (i = next++) < n;) fn(i);
-        });
-    for (auto& t : pool) t.join();
-}
-
-// ---- plausibility of weak decodes ------------------------------------------------------------------------------------
-// Beyond WSJT-X 3.0.2. On noise almost every false decode is a message nobody sends at that level: a rare message type,
-// "R" with a grid, a callsign no country issues. Only weak decodes are held to this; strong ones always pass.
-
-bool isGrid4(const std::string& g);
-std::vector<std::string> words(const std::string& m);
-
-bool plausibleWeak(const std::string& m, const uint8_t* bits, const Ft8Options& opt)
-{
-    const int n3 = bits[71] * 4 + bits[72] * 2 + bits[73], i3 = bits[74] * 4 + bits[75] * 2 + bits[76];
-    if (!opt.contest && (i3 == 3 || i3 == 5 || (i3 == 0 && (n3 == 3 || n3 == 4)))) return false;   // contest exchanges
-    if (!opt.hound && i3 == 0 && n3 == 1) return false;                                            // Fox's multi-answers
-    if (i3 == 0 && (n3 == 5 || n3 == 6)) return false;                                             // telemetry, WSPR
-    const auto w = words(m);
-    if (w.size() == 4 && w[2] == "R" && isGrid4(w[3])) return false;
-    for (const auto& c : w) {
-        if (c == "<...>" && i3 == 4) return false;
-        if (c.size() >= 3 && (c[0] == '0' || c[0] == '1') && std::isalpha((unsigned char)c[1])) return false;
-    }
-    return true;
-}
-
-// ---- a7: the next message of a station heard in the same sequence 30 s ago (ft8_a7.f90) ------------------------------
-
-std::vector<std::string> words(const std::string& m)
-{
-    std::vector<std::string> w;
-    size_t i = 0;
-    while (i < m.size()) {
-        while (i < m.size() && m[i] == ' ') ++i;
-        size_t j = i;
-        while (j < m.size() && m[j] != ' ') ++j;
-        if (j > i) w.push_back(m.substr(i, j - i));
-        i = j;
-    }
-    return w;
-}
-
-bool isGrid4(const std::string& g)
-{
-    return g.size() == 4 && g[0] >= 'A' && g[0] <= 'R' && g[1] >= 'A' && g[1] <= 'R' && std::isdigit((unsigned char)g[2]) &&
-           std::isdigit((unsigned char)g[3]);
-}
-
-struct A7Entry {
-    float dt = 0, hz = 0;
-    std::string c1, c2, grid;   // c1 may be "CQ" or "CQ DX"
-    bool used = false;          // the same station was decoded near here this period
-};
-
-// ft8_a7_save's table entry for a decode, or false when it has none.
-bool a7Entry(const std::string& msg, float dt, float hz, A7Entry& e)
-{
-    if (msg.find('/') != std::string::npos || msg.find('<') != std::string::npos) return false;
-    const auto w = words(msg);
-    if (w.size() < 2 || w[0].compare(0, 3, "CQ_") == 0) return false;
-    e = A7Entry{};
-    e.dt = dt;
-    e.hz = hz;
-    if (w[0] == "CQ" && w[1].size() <= 2) {
-        if (w.size() < 3) return false;
-        e.c1 = "CQ " + w[1];
-        e.c2 = w[2];
-    } else {
-        e.c1 = w[0];
-        e.c2 = w[1];
-    }
-    if (isGrid4(w.back()) && w.back() != "RR73") e.grid = w.back();
-    return true;
-}
-
 struct Hyp {
     std::string text;
     Bits174 cw;
@@ -754,33 +668,7 @@ struct Hyp {
 std::vector<Hyp> a7Hypotheses(const A7Entry& e, bool bothRr73)
 {
     std::vector<Hyp> h;
-    const bool cq = e.c1.compare(0, 2, "CQ") == 0;
-    const std::string c1 = cq ? std::string("QU1RK") : e.c1;   // decoys, as in jt9: they compete, never win
-    auto add = [&](const std::string& t, bool ack) {
-        const auto r = AetherSDR::ft8Pack77(t);
-        if (!r.ok || r.undefined) return;
-        std::array<uint8_t, 77> b{};
-        for (int i = 0; i < 77; ++i) b[i] = uint8_t(r.bits[i]);
-        if (ack) {   // WSJT-X 3.3's RR73: igrid4 = 32403 instead of the grid RR73
-            if (r.i3 != 1) return;
-            for (int i = 0; i < 15; ++i) b[59 + i] = (32403 >> (14 - i)) & 1;
-        }
-        h.push_back({t, encode(b.data())});
-    };
-    const std::string base = c1 + " " + e.c2;
-    add(base, false);
-    add(base + " RRR", false);
-    add(base + " RR73", false);
-    if (bothRr73) add(base + " RR73", true);
-    add(base + " 73", false);
-    add(e.grid.empty() ? "CQ " + e.c2 : "CQ " + e.c2 + " " + e.grid, false);
-    if (!e.grid.empty()) add(base + " " + e.grid, false);
-    char rpt[8];
-    for (int s = -50; s <= 49; ++s) {
-        std::snprintf(rpt, sizeof rpt, "%+03d", s);
-        add(base + " " + rpt, false);
-        add(base + " R" + rpt, false);
-    }
+    for (const auto& m : a7Messages(e, bothRr73)) h.push_back({m.text, encode(m.bits.data())});
     return h;
 }
 
@@ -893,7 +781,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             bool ok = false;
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
             if (!ok || known(m)) continue;
-            if (opt.weakCheck && snr < opt.weakBelow && !plausibleWeak(m, t.bits.data(), opt)) continue;
+            if (opt.weakCheck && snr < opt.weakBelow && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound)) continue;
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
