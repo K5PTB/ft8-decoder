@@ -48,4 +48,66 @@ for what, ok in [("a7 decodes a CQ: CQ W6ING FM07 at 011500", ("011500", "CQ W6I
                  ("no false AP decode naming K5PTB", not any("K5PTB" in m for _, m in got))]:
     print(f"{'ok  ' if ok else 'FAIL'} {what}")
     bad += not ok
+# Live audio, as AetherSDR streams it: a discontinuity and a label at each period's start, small frames, the stages at
+# 41, 47 and 50 half-symbols (FT4: 21). After each stage's audio the test waits for `busy` false, as real time would
+# give the decoder time; so no stage is skipped and the result does not depend on the machine's speed.
+import threading, queue
+ft4rec = sorted(glob.glob(os.path.expanduser("~/ft8-bench/recordings/20m-ft4-agcoff/*.wav")))[0]
+ft4pcm = wave.open(ft4rec).readframes(90000)
+def live(slots, mode="FT8", cut=None):
+    audio, stops = (pcm, [41, 47, 50]) if mode == "FT8" else (ft4pcm, [21])
+    p = subprocess.Popen([P], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    got, q = [], queue.Queue()
+    def read():
+        for l in p.stdout:
+            x = json.loads(l); got.append(x); q.put(x)
+    t = threading.Thread(target=read, daemon=True); t.start()
+    def send(b): p.stdin.write(b); p.stdin.flush()
+    def idle():   # a decoder that never says it is idle fails the checks below: no decodes come back
+        while True:
+            x = q.get(timeout=60)
+            if x["t"] == "busy" and x["busy"] is False: return
+    send(H)
+    for i, s in enumerate(slots):
+        send(fr(2, b'{"t":"discontinuity"}') + cfg(mode=mode, depth=3, live_audio=True, busy_events=True, utc=s))
+        n = len(audio) // 2 if cut is None or i < len(slots) - 1 else cut
+        for k in range(0, n, 1152):
+            e = min(n, k + 1152)
+            send(fr(1, audio[2 * k: 2 * e]))
+            if any(k < h * 3456 <= e for h in stops):
+                try: idle()
+                except queue.Empty:
+                    p.kill(); p.wait(); return []
+    send(fr(2, b'{"t":"discontinuity"}') + fr(2, b'{"t":"halt"}'))
+    p.stdin.close(); p.wait(timeout=120); t.join(timeout=10)
+    return got
+out = live(["01:00:00", "01:00:15", "01:00:30"])
+dec = [l for l in out if l["t"] == "decode"]
+fin = [l["period_end"] for l in out if l["t"] == "decode_finished"]
+busy = [l for l in out if l["t"] == "busy"]
+keys = [(l["time"], l["message"].replace("<", "").replace(">", "")) for l in dec]
+ready = out[0] if out else {}
+for what, ok in [("live: ready says live_audio", ready.get("live_audio") is True),
+                 ("live: one decode_finished a period", fin == ["010000", "010015", "010030"]),
+                 ("live: no message twice in a period", len(keys) == len(set(keys)) and len(dec) > 0),
+                 ("live: every period decodes at 41 first, and only at 41, 47 and 50",
+                  {l["pass"] for l in dec} <= {41, 47, 50} and all(next(l["pass"] for l in dec if l["time"] == f) == 41 for f in fin)),
+                 ("live: no stage skipped when the decoder has time", not any(l["t"] == "pass_skipped" for l in out)),
+                 ("live: busy lines end false", busy and busy[-1]["busy"] is False),
+                 ("live: busy true names the period and stage", all(b.get("period_end") and b.get("nzhsym") in (41, 47, 50) for b in busy if b["busy"]))]:
+    print(f"{'ok  ' if ok else 'FAIL'} {what}")
+    bad += not ok
+# a period cut short before its final (monitoring stopped): its early decodes stand, it sends no decode_finished
+out = live(["01:00:00", "01:00:15"], cut=150000)
+fin = [l["period_end"] for l in out if l["t"] == "decode_finished"]
+early = [l for l in out if l["t"] == "decode" and l["time"] == "010015"]
+ok = fin == ["010000"] and early and all(l["pass"] in (41, 47) for l in early)
+print(f"{'ok  ' if ok else 'FAIL'} live: a period cut before its final sends its early decodes and no decode_finished ({fin}, {len(early)} early)")
+bad += not ok
+out = live(["01:00:00", "01:00:07"], mode="FT4")
+dec = [l for l in out if l["t"] == "decode"]
+fin = [l["period_end"] for l in out if l["t"] == "decode_finished"]
+ok = fin == ["010000", "010007"] and dec and {l["pass"] for l in dec} == {21}
+print(f"{'ok  ' if ok else 'FAIL'} live FT4: one stage at 21 a period ({fin}, {len(dec)} decodes)")
+bad += not ok
 sys.exit(1 if bad else 0)

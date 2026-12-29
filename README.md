@@ -49,9 +49,18 @@ the candidate search nor a deeper code search is the limit in clean noise; the g
 `ready` names the program: `"decoder":"ft8dec"`, `"version"`, `"modes":["FT8","FT4"]`. Configure keys read: mode,
 trperiod, depth, nfa, nfb, rxfreq, tx_audio_offset_hz, mycall, mygrid, his_call, his_grid, qso_progress_state, utc,
 ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads, multithreaded_ft8 (off: one thread; WSJT-X's separate
-multithreaded decoder is not copied, since the decodes here do not depend on the thread count). Commands: flush, halt. Output: ready, decode (time, snr, dt, freq,
-message, ap, plus hard and pass), decode_finished, error. Each period decodes once, when its audio is complete; there is
-no live mode with early passes yet.
+multithreaded decoder is not copied, since the decodes here do not depend on the thread count), live_audio, busy_events.
+Commands: flush, discontinuity, cancel, halt. Output: ready (with `"live_audio":true`), decode (time, snr, dt, freq,
+message, ap, pass: the stage's half-symbol; plus hard, and step: the decoder's own pass), decode_finished, busy,
+pass_skipped, error.
+
+From a file (`live_audio` false), each period decodes once, when its audio is complete. From live audio, as WSJT-X does:
+FT8 decodes at 41, 47 and 50 half-symbols (11.8, 13.5 and 14.4 s into the slot), FT4 once at 21 (6.05 s). The early
+stages decode what has arrived (the passes, a7 and a8, no refinement); the final is the full decode of the 14.4 s, and
+sends only what the period has not sent. Decoding runs on its own thread, so audio keeps coming in: an early stage due
+while the decoder is still busy is skipped (`pass_skipped`), and one still running when the final is due stops at its
+next pass. `FT8DEC_STAGES=1` runs the early stages from a file too, to measure them; `FT8DEC_LIVE_FINAL` moves the
+live final (in half-symbols, 42 to 52).
 
 Experiments: `FT8DEC_*` environment variables switch the additions (see `src/main.cpp`); `FT8DEC_TRACE=hz,dt` and
 `FT8DEC_TRUTH=message` show what happened to one signal; `FT8DEC_RESIDUE=file` writes the audio after all subtractions.

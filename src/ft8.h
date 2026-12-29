@@ -7,6 +7,7 @@
 #include "ldpc.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,7 +65,10 @@ public:
     Ft8Decoder();
     ~Ft8Decoder();
     // audio: 180000 samples (15 s). slot: its number since some epoch (the parity tells even from odd).
-    std::vector<Ft8Decode> decode(const float* audio, long slot, const Ft8Options& opt, const Station& st);
+    // stop > 0: an early stage on the first `stop` samples (jt9's 41 and 47), which a set `cancel` cuts short between
+    // passes; it changes nothing the slot's final decode reads but the hash table of calls.
+    std::vector<Ft8Decode> decode(const float* audio, long slot, const Ft8Options& opt, const Station& st, int stop = 0,
+                                  const std::atomic<bool>* cancel = nullptr);
 
     struct Impl;
 private:

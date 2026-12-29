@@ -40,8 +40,10 @@ struct Spectrum {
     float at(int i, int m) const { return s[size_t(m - 1) * NH1 + (i - 1)]; }
 };
 
-Spectrum spectrum(const float* dd)
+// samples: how much of the slot is audio (an early stage has only its start); the noise is measured on that part
+Spectrum spectrum(const float* dd, int samples = NMAX)
 {
+    const int rows = samples >= NMAX ? NHSYM : std::clamp((samples - NSPS) / NSTEP + 1, 10, NHSYM);
     Spectrum sp;
     sp.s.assign(size_t(NH1) * NHSYM, 0.f);
     std::vector<float> x(NFFT1);
@@ -55,11 +57,11 @@ Spectrum spectrum(const float* dd)
     }
     // Noise: the 10% point over time of each bin, as an exponential variable's mean; then the 30% point of those
     // within 300 Hz, so that a station, which fills its own 50 Hz, does not count as noise.
-    std::vector<float> q(NH1), col(NHSYM);
+    std::vector<float> q(NH1), col(rows);
     for (int i = 1; i <= NH1; ++i) {
-        for (int m = 1; m <= NHSYM; ++m) col[m - 1] = sp.at(i, m);
-        std::nth_element(col.begin(), col.begin() + NHSYM / 10, col.end());
-        q[i - 1] = col[NHSYM / 10] / 0.10536f * 90000.f / NSPS;
+        for (int m = 1; m <= rows; ++m) col[m - 1] = sp.at(i, m);
+        std::nth_element(col.begin(), col.begin() + rows / 10, col.end());
+        q[i - 1] = col[rows / 10] / 0.10536f * 90000.f / NSPS;
     }
     sp.noise.resize(NH1);
     std::vector<float> w;
@@ -932,11 +934,12 @@ struct Model {
 
 // Subtracts the signal of these tones starting at sample nstart: its slowly varying complex amplitude is the audio
 // times the conjugate reference, smoothed over nfilt samples (jt9: 4000). Returns its power (input units).
-double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstart, int nfilt = 4000, Model* model = nullptr)
+double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstart, int nfilt = 4000, Model* model = nullptr,
+                int nmax = NMAX)
 {
     const std::vector<cf> ref = gfsk(tone.data(), NN, NSPS, 2.0, f0, false);
     if (model) model->nstart = nstart;
-    return lpfSubtract(dd, NMAX, ref, nstart, nfilt, model ? &model->y : nullptr, 0, NFRAME);
+    return lpfSubtract(dd, nmax, ref, nstart, nfilt, model ? &model->y : nullptr, 0, NFRAME);
 }
 
 void putBack(float* dd, const Model& m)
@@ -1026,15 +1029,16 @@ Ft8Decoder::~Ft8Decoder() = default;
 // decode is subtracted, then a low point of those within 300 Hz. As jt9's baseline (the lower envelope of the slot's
 // mean spectrum), and unlike the decoder's own noise estimate (a 10% point over time, robust to stations but low in
 // band noise that comes and goes), it counts crashes and fading noise as WSJT-X does.
-std::vector<float> reportNoise(const float* residual)
+std::vector<float> reportNoise(const float* residual, int samples = NMAX)
 {
-    const Spectrum sp = spectrum(residual);
+    const int rows = samples >= NMAX ? NHSYM : std::clamp((samples - NSPS) / NSTEP + 1, 10, NHSYM);
+    const Spectrum sp = spectrum(residual, samples);
     static const double pct = [] { const char* e = std::getenv("FT8DEC_SNR_PCT"); return e ? std::atof(e) : 0.3; }();
     std::vector<float> q(NH1), w, noise(NH1);
     for (int i = 1; i <= NH1; ++i) {
         double sum = 0;
-        for (int m = 1; m <= NHSYM; ++m) sum += sp.at(i, m);
-        q[i - 1] = float(sum / NHSYM * 90000.0 / NSPS);
+        for (int m = 1; m <= rows; ++m) sum += sp.at(i, m);
+        q[i - 1] = float(sum / rows * 90000.0 / NSPS);
     }
     for (int i = 0; i < NH1; ++i) {
         w.clear();
@@ -1046,10 +1050,17 @@ std::vector<float> reportNoise(const float* residual)
     return noise;
 }
 
-std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st)
+std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st,
+                                          int stop, const std::atomic<bool>* cancel)
 {
     AetherSDR::ft8SetStation(d->book, st.myCall, st.hisCall);
+    // An early stage (stop > 0) decodes the slot's first `stop` samples: the passes, a7 and a8, no refinement, and it
+    // leaves the decoder's memory of earlier slots as it was. The final decode is the same with or without one.
+    const bool early = stop > 0 && stop < NMAX;
+    const int len = early ? stop : NMAX;
     std::vector<float> dd(audio, audio + NMAX);
+    if (early) std::fill(dd.begin() + len, dd.end(), 0.f);
+    auto cancelled = [&] { return early && cancel && cancel->load(); };
     const int seq = int(((slot % 2) + 2) % 2);
     std::vector<A7Entry> prev = d->a7Slot[seq] == slot - 2 ? d->a7[seq] : std::vector<A7Entry>{};
     std::vector<A7Entry> now;
@@ -1077,7 +1088,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     const float syncmin = opt.depth <= 2 ? 2.1f : 1.3f;
     auto take = [&](const std::array<int, NN>& tone, double f0, double tstart, const Spectrum& sp) {
         Sig g{tone, f0, nint(tstart * 12000), 0, {}};
-        const double p = subtract(dd.data(), tone, f0, g.nstart, 4000, opt.refine ? &g.model : nullptr);
+        const double p = subtract(dd.data(), tone, f0, g.nstart, 4000, opt.refine ? &g.model : nullptr, len);
         const int bin = std::clamp(nint((f0 + 22) / kDf) - 1, 0, NH1 - 1);
         g.snr = 10 * std::log10(std::max(p, 1e-12) / (std::max(sp.noise[bin], 1e-12f) * 2500.0 / 6000.0));
         g.power = p;
@@ -1099,9 +1110,9 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             std::fill(gated.begin(), gated.begin() - gate, 0.f);
         }
         const float* src = gate != 0 ? gated.data() : dd.data();
-        const Spectrum spg = spectrum(src);
+        const Spectrum spg = gate != 0 ? spectrum(src) : spectrum(src, len);
         const std::vector<Cand> cands = candidates(spg, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
-        const Spectrum sp = gate != 0 ? spectrum(dd.data()) : spg;   // the noise for SNRs: from the whole slot
+        const Spectrum sp = gate != 0 ? spectrum(dd.data(), len) : spg;   // the noise for SNRs: from the whole slot
         const Big big(src);
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
@@ -1197,7 +1208,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     };
     auto a7 = [&]() {
         if (!opt.ap || !opt.a7 || prev.empty()) return 0;
-        const Spectrum sp = spectrum(dd.data());
+        const Spectrum sp = spectrum(dd.data(), len);
         const Big big(dd.data());
         std::vector<A7Try> tries(prev.size());
         if (std::getenv("FT8DEC_A7DEBUG"))
@@ -1242,22 +1253,22 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         const int nc = removeCarriers(dd.data(), opt.lowHz, opt.highHz);
         if (std::getenv("FT8DEC_DEBUG")) std::fprintf(stderr, "slot %ld: %d carriers removed\n", slot, nc);
     }
-    if (opt.earlyPass && opt.depth >= 2) pass(1, 41, 41 * 3456);
-    if (opt.latePass && opt.depth >= 2) pass(1, 42, -42000);
+    if (!early && opt.earlyPass && opt.depth >= 2) pass(1, 41, 41 * 3456);
+    if (!early && opt.latePass && opt.depth >= 2) pass(1, 42, -42000);
     const int npass = opt.depth == 1 ? 2 : 3;
-    for (int ipass = 1; ipass <= npass; ++ipass) {
+    for (int ipass = 1; ipass <= npass && !cancelled(); ++ipass) {
         if (ipass == 3 && out.empty()) continue;
         pass(ipass == 1 ? 1 : 2, ipass);
     }
-    a7();
-    for (int k = 0; opt.refine && k < opt.extraPasses; ++k) {
+    if (!cancelled()) a7();
+    for (int k = 0; !early && opt.refine && k < opt.extraPasses; ++k) {
         refine();
         const int n = pass(2, 4 + k) + a7();
         if (n == 0) break;
     }
-    if (opt.ap && opt.a8 && st.hisCall.size() >= 3 && st.hisGrid.size() >= 4 &&
+    if (!cancelled() && opt.ap && opt.a8 && st.hisCall.size() >= 3 && st.hisGrid.size() >= 4 &&
         std::none_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message.find(st.hisCall) != std::string::npos; })) {
-        const Spectrum sp = spectrum(dd.data());
+        const Spectrum sp = spectrum(dd.data(), len);
         const Big big(dd.data());
         const A8Try t = a8Decode(big, st, opt.bothRr73, threads);
         if (t.ok && !known(t.text)) {
@@ -1273,8 +1284,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             remember(r.message, r.dt, r.hz);
         }
     }
-    if (opt.deep) {
-        const Spectrum sp = spectrum(dd.data());
+    if (!early && opt.deep) {
+        const Spectrum sp = spectrum(dd.data(), len);
         const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
         const Big big(dd.data());
         std::vector<Try> tries(cands.size());
@@ -1300,12 +1311,12 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             remember(m, r.dt, r.hz);
         }
     }
-    if (opt.combine) {
+    if (!early && opt.combine) {
         auto near = [&](double hz) {
             return std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return std::fabs(x.hz - hz) < 3; });
         };
         if (d->leftSlot[seq] == slot - 2 && !d->left[seq].empty()) {
-            const Spectrum sp = spectrum(dd.data());
+            const Spectrum sp = spectrum(dd.data(), len);
             const Big big(dd.data());
             const auto& L = d->left[seq];
             std::vector<Try> tries(L.size());
@@ -1335,7 +1346,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             }
         }
         // keep this slot's undecoded signals for the next transmission
-        const Spectrum sp = spectrum(dd.data());
+        const Spectrum sp = spectrum(dd.data(), len);
         const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
         const Big big(dd.data());
         std::vector<Front> fronts(cands.size());
@@ -1356,7 +1367,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     }
     // Reported SNRs, against the noise left in the slot (the decoder's gates above keep their own estimate)
     if (!out.empty()) {
-        const std::vector<float> noise = reportNoise(dd.data());
+        const std::vector<float> noise = reportNoise(dd.data(), len);
         // Noise in the fit, against the noise in 2500 Hz: 2 |a|^2 of the amplitude, averaged over 60-sample blocks and
         // then a cos^2 window of 4000 samples (subtract's nfilt), so 2 / 60 * sum w^2 / (sum w)^2, times 6000 / 2500.
         static const double fitNoise = [] {
@@ -1410,6 +1421,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
                 now.erase(std::remove_if(now.begin(), now.end(), [&](const A7Entry& e) { return e.hz == r.hz && e.dt == r.dt; }), now.end());
         out.erase(std::remove_if(out.begin(), out.end(), [](const Ft8Decode& r) { return r.message.empty(); }), out.end());
     }
+    if (early) return out;
     d->a7[seq] = now;
     d->a7Slot[seq] = slot;
     if (const char* f = std::getenv("FT8DEC_RESIDUE")) {   // for study: the audio after all subtractions
