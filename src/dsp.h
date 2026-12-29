@@ -16,6 +16,6 @@ void fftr(const float* in, size_t n, cf* out);   // n real samples to n/2+1 bins
 // The complex GFSK waveform exp(i phi(t)) of a tone sequence starting at frequency f0, as WSJT-X makes it
 // (gen_ft8wave / gen_ft4wave): Gaussian-smoothed frequency pulses over three symbols, raised-cosine ramps.
 // FT8: nsym*nsps samples, sample 0 at the start of the first symbol. FT4: (nsym+2)*nsps, with a ramp symbol each end.
-std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0, bool ft4);
+std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0, bool ft4, int fs = kFs);
 
 }  // namespace dec

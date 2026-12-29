@@ -40,7 +40,7 @@ void fftr(const float* in, size_t n, cf* out)
     if (ii < n) out[i] = cf(t[ii], 0);
 }
 
-std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0, bool ft4)
+std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0, bool ft4, int fs)
 {
     const int n = nsps;
     const double k = M_PI * std::sqrt(2.0 / std::log(2.0)) * bt;
@@ -67,10 +67,10 @@ std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0,
     }
     std::vector<cf> w(len);
     double ph = 0;
-    const double two = 2 * M_PI / kFs;
+    const double two = 2 * M_PI / fs;
     for (size_t i = 0; i < len; ++i) {
         w[i] = cf(float(std::cos(ph)), float(std::sin(ph)));
-        ph += two * (f0 + d[off + i] * kFs / n);
+        ph += two * (f0 + d[off + i] * fs / n);
         if (ph > 1e4) ph = std::fmod(ph, 2 * M_PI);
     }
     for (int i = 0; i < r; ++i) {

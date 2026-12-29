@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -276,6 +278,62 @@ constexpr int8_t kRr73Ack[19] = {0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1,
 constexpr int kApPasses[6] = {2, 2, 2, 4, 4, 3};
 constexpr int kApTypes[6][4] = {{1, 2, 0, 0}, {2, 3, 0, 0}, {2, 3, 0, 0}, {3, 4, 5, 6}, {3, 4, 5, 6}, {3, 1, 2, 0}};
 
+// ---- the signal's exact start and frequency, for a clean subtraction -------------------------------------------------
+// Beyond WSJT-X: jt9 subtracts at the start of its 5 ms grid and the frequency of its 0.5 Hz grid; what that leaves of a
+// strong signal hides its neighbors. Here both are fitted on the 200 Hz baseband: power of the correlation with the
+// known waveform in 1 s blocks (so that fading does not matter), fractional delays by a phase ramp in frequency.
+
+void fitSignal(const cf* cd0, const std::array<int, NN>& tone, int ibest, double f1, double& tstart, double& f0)
+{
+    constexpr int NF = 4096, BL = 200;
+    const std::vector<cf> full = gfsk(tone.data(), NN, NSPS, 2.0, 0.0, false);   // made at 12 kHz: exact phase
+    std::vector<cf> r(full.size() / 60);
+    for (size_t i = 0; i < r.size(); ++i) r[i] = full[i * 60];
+    std::vector<cf> R(NF, cf(0, 0));
+    std::copy(r.begin(), r.end(), R.begin());
+    fftc(R.data(), NF, true);
+    std::vector<cf> rs(NF);
+    auto score = [&](double tau, double df) {
+        for (int k = 0; k < NF; ++k) {
+            const int kk = k < NF / 2 ? k : k - NF;
+            const double ph = -2 * M_PI * kk * tau / NF;
+            rs[k] = R[k] * cf(float(std::cos(ph)), float(std::sin(ph)));
+        }
+        fftc(rs.data(), NF, false);
+        double s = 0;
+        cf z(0, 0);
+        const double w = -2 * M_PI * df / 200;
+        const cf step(float(std::cos(w)), float(std::sin(w)));
+        cf rot(1, 0);
+        for (int t = 0; t < NFFT2; ++t) {
+            z += cd0[t] * std::conj(rs[t]) * rot;
+            rot *= step;
+            if ((t + 1) % BL == 0) { s += std::norm(z); z = cf(0, 0); }
+            if ((t & 255) == 255) rot /= std::abs(rot);
+        }
+        return s + std::norm(z);
+    };
+    double tau = ibest, df = 0;
+    auto line = [&](double& v, double step, int n, bool isTau) {
+        double bestv = v, bests = -1;
+        for (int i = -n; i <= n; ++i) {
+            const double x = v + i * step;
+            const double sc = isTau ? score(x, df) : score(tau, x);
+            if (sc > bests) { bests = sc; bestv = x; }
+        }
+        const double a = isTau ? score(bestv - step, df) : score(tau, bestv - step);
+        const double c = isTau ? score(bestv + step, df) : score(tau, bestv + step);
+        const double den = a - 2 * bests + c;
+        v = bestv + (den < 0 ? std::clamp(0.5 * step * (a - c) / den, -step, step) : 0.0);
+    };
+    line(tau, 0.25, 6, true);
+    line(df, 0.1, 6, false);
+    line(tau, 0.05, 3, true);
+    line(df, 0.02, 3, false);
+    tstart = tau / 200.0;
+    f0 = std::lround(f1 / (12000.0 / NBIG)) * (12000.0 / NBIG) + df;
+}
+
 // ---- one candidate (ft8b.f90) -------------------------------------------------------------------------------------
 
 struct Ctx {
@@ -286,6 +344,7 @@ struct Ctx {
 
 struct Try {
     bool ok = false;
+    double tstart = 0, f0 = 0;   // fitted start (s from the slot's start) and frequency of the first tone
     std::array<uint8_t, 77> bits{};
     std::array<int, NN> tone{};
     double f1 = 0;
@@ -475,6 +534,7 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
         r.ok = true;
         std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
         r.tone = tonesOf(r.bits.data());
+        fitSignal(cd0.data(), r.tone, ibest, f1, r.tstart, r.f0);
         r.f1 = f1;
         r.ibest = ibest;
         r.nsync = nsync;
@@ -586,7 +646,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         for (size_t i = 0; i < cands.size(); ++i) {
             const Try& t = tries[i];
             if (!t.ok) continue;
-            const double p = subtract(dd.data(), t.tone, t.f1, (t.ibest - 1) * 60);
+            const double p = subtract(dd.data(), t.tone, t.f0, nint(t.tstart * 12000));
             const int bin = std::clamp(nint((t.f1 + 22) / kDf) - 1, 0, NH1 - 1);
             const double snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
             if (t.nsync <= 10 && snr < -25) continue;
@@ -597,14 +657,17 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
-            r.dt = float(t.ibest / 200.0 - 0.5);
-            r.hz = float(t.f1);
+            r.dt = float(t.tstart - 0.5);
+            r.hz = float(t.f0);
             r.ap = t.ap;
             r.hardErrors = t.hard;
             r.dmin = t.dmin;
             r.pass = ipass;
             out.push_back(r);
         }
+    }
+    if (const char* f = std::getenv("FT8DEC_RESIDUE")) {   // for study: the audio after all subtractions
+        if (FILE* fp = std::fopen(f, "wb")) { std::fwrite(dd.data(), sizeof(float), dd.size(), fp); std::fclose(fp); }
     }
     return out;
 }
