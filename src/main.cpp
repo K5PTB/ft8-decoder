@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <type_traits>
@@ -173,16 +174,35 @@ bool readAll(void* p, size_t n)
 
 }  // namespace
 
-int main(int, char**)
+#ifndef FT8DEC_VERSION
+#define FT8DEC_VERSION "unknown"
+#endif
+
+int main(int argc, char** argv)
 {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "-v") == 0 || std::strcmp(argv[i], "--version") == 0) {
+            std::printf("ft8dec %s\n", FT8DEC_VERSION);
+            return 0;
+        }
     unsigned char hdr[8];
     if (!readAll(hdr, 8) || std::memcmp(hdr, "WSJT", 4) != 0 || hdr[4] != 0 || hdr[5] != 1 || hdr[6] != 12 || hdr[7] != 0) {
         std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"bad session header\"}\n");
         return 1;
     }
-    std::printf("{\"v\":1,\"t\":\"ready\",\"modes\":[\"FT8\"],\"encodes\":[],\"protocol\":1,\"decoder\":\"ft8dec\"}\n");
+    std::printf("{\"v\":1,\"t\":\"ready\",\"modes\":[\"FT8\"],\"encodes\":[],\"protocol\":1,\"decoder\":\"ft8dec\",\"version\":\"%s\"}\n", FT8DEC_VERSION);
     std::fflush(stdout);
     Session s;
+    // Experiments: settings from the environment.
+    auto envNum = [](const char* k, auto& v) {
+        if (const char* e = std::getenv(k)) v = static_cast<std::remove_reference_t<decltype(v)>>(std::atof(e));
+    };
+    envNum("FT8DEC_FAST_ABOVE", s.opt.fastAbove);
+    envNum("FT8DEC_FAST_FILTER", s.opt.fastFilter);
+    envNum("FT8DEC_EXTRA", s.opt.extraPasses);
+    if (const char* e = std::getenv("FT8DEC_REFINE")) s.opt.refine = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_A7")) s.opt.a7 = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_BOTH_RR73")) s.opt.bothRr73 = std::atoi(e) != 0;
     std::vector<char> body;
     for (;;) {
         unsigned char h[5];

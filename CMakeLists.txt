@@ -14,7 +14,10 @@ target_include_directories(ft8core PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(ft8core PUBLIC Threads::Threads)
 
+execute_process(COMMAND git describe --always --dirty WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                OUTPUT_VARIABLE FT8DEC_GIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 add_executable(ft8dec src/main.cpp)
+target_compile_definitions(ft8dec PRIVATE FT8DEC_VERSION="0.1-${FT8DEC_GIT}")
 target_link_libraries(ft8dec ft8core)
 
 add_executable(unit_tests tests/unit.cpp)
