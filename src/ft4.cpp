@@ -672,7 +672,7 @@ std::vector<Ft8Decode> Ft4Decoder::decode(const float* audio, long slot, const F
         bool ok = false;
         const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.msg.begin(), t.msg.end()), ok);
         if (!ok || known(m)) return 0;
-        if (opt.weakCheck && snr < opt.weakBelow && !plausibleWeak(m, t.msg.data(), opt.contest, opt.hound)) return 0;
+        if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.msg.data(), opt.contest, opt.hound, snr)) return 0;
         Ft8Decode r;
         r.message = m;
         r.snr = std::max(-25, nint(snr));

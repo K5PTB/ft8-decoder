@@ -33,6 +33,7 @@ struct Ft8Options {
     int extraPasses = 2;
     double fastAbove = 99; // SNR above which the refit follows the amplitude faster
     int fastFilter = 2000;
+    bool carriers = true;  // steady carriers are taken out before decoding
     bool weakCheck = true; // weak decodes must be plausible messages (see plausibleWeak)
     double weakBelow = -18;
     bool contest = false;  // the operator takes part in a contest: its exchanges are expected

@@ -21,7 +21,7 @@ namespace dec {
 namespace {
 
 constexpr int NMAX = 180000, NSPS = 1920, NN = 79, NFFT1 = 3840, NH1 = 1920, NSTEP = 480, NHSYM = 372, JZ = 62;
-constexpr int NP2 = 2812, NBIG = 192000, NFFT2 = 3200, NFRAME = NSPS * NN;
+constexpr int NP2 = 3000, NBIG = 192000, NFFT2 = 3200, NFRAME = NSPS * NN;
 constexpr int icos7[7] = {3, 1, 4, 0, 6, 5, 2};
 constexpr int gray[8] = {0, 1, 3, 2, 5, 6, 4, 7};
 constexpr float kDf = 12000.f / NFFT1, kTstep = NSTEP / 12000.f;
@@ -232,6 +232,51 @@ float sync8d(const cf* cd0, int i0, const cf* twk)
         }
     }
     return sync;
+}
+
+// ---- carriers ------------------------------------------------------------------------------------------------------
+// Beyond WSJT-X: a steady carrier (a birdie, someone tuning) over an FT8 signal ruins its symbols. FT8 holds a tone for
+// 1.3 s at most (8 equal symbols in a CQ); a line that stays within 3 Hz for 2.5 s or more is taken out first, with the
+// same slowly varying amplitude as a station.
+
+int removeCarriers(float* dd, int nfa, int nfb)
+{
+    // In the slot's spectrum (1/16 Hz bins) a carrier of 2.5 s or more is a spike 0.4 Hz wide or less; even a strong FT8
+    // station spreads each tone over 6 Hz. A spike 20 dB over the median of its +-4 Hz is a carrier.
+    const Big big(dd);
+    const double df = 12000.0 / NBIG;
+    const int ia = nint(nfa / df), ib = std::min(nint((nfb + 60) / df), NBIG / 2 - 70);
+    std::vector<float> p(NBIG / 2 + 1);
+    for (int i = 0; i <= NBIG / 2; ++i) p[i] = std::norm(big.cx[i]);
+    std::vector<float> w;
+    int n = 0;
+    for (int i = std::max(ia, 70); i <= ib; ++i) {
+        if (p[i] < p[i - 1] || p[i] < p[i + 1]) continue;
+        w.clear();
+        for (int j = i - 64; j <= i + 64; ++j)
+            if (std::abs(j - i) > 8) w.push_back(p[j]);
+        std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+        if (p[i] < 100.f * w[w.size() / 2]) continue;
+        // narrow: half the power within +-0.25 Hz
+        float near = 0, wide = 0;
+        for (int j = -32; j <= 32; ++j) {
+            wide += p[i + j];
+            if (std::abs(j) <= 4) near += p[i + j];
+        }
+        if (near < 0.5f * wide) continue;
+        const double ya = std::sqrt(p[i - 1]), yb = std::sqrt(p[i]), yc = std::sqrt(p[i + 1]);
+        const double den = ya - 2 * yb + yc;
+        const double f = (i + (den < 0 ? 0.5 * (ya - yc) / den : 0.0)) * df;
+        std::vector<cf> ref(NMAX);
+        for (int k = 0; k < NMAX; ++k) {
+            const double ph = 2 * M_PI * f * k / 12000.0;
+            ref[k] = cf(float(std::cos(ph)), float(std::sin(ph)));
+        }
+        lpfSubtract(dd, NMAX, ref, 0, 4000, nullptr, 0, NMAX);
+        ++n;
+        i += 8;
+    }
+    return n;
 }
 
 // ---- tones, a priori information ----------------------------------------------------------------------------------
@@ -735,7 +780,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             bool ok = false;
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
             if (!ok || known(m)) continue;
-            if (opt.weakCheck && snr < opt.weakBelow && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound)) continue;
+            if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
@@ -792,6 +837,10 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         }
     };
 
+    if (opt.carriers) {
+        const int nc = removeCarriers(dd.data(), opt.lowHz, opt.highHz);
+        if (std::getenv("FT8DEC_DEBUG")) std::fprintf(stderr, "slot %ld: %d carriers removed\n", slot, nc);
+    }
     const int npass = opt.depth == 1 ? 2 : 3;
     for (int ipass = 1; ipass <= npass; ++ipass) {
         if (ipass == 3 && out.empty()) continue;

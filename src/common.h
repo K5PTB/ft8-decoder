@@ -84,8 +84,14 @@ inline bool a7Entry(const std::string& msg, float dt, float hz, A7Entry& e)
 // Beyond WSJT-X 3.0.2. On noise almost every false decode is a message nobody sends at that level: a rare message type,
 // "R" with a grid, a callsign no country issues. Only weak decodes are held to this; strong ones always pass.
 
-inline bool plausibleWeak(const std::string& m, const uint8_t* bits, bool contest, bool hound)
+inline bool plausibleWeak(const std::string& m, const uint8_t* bits, bool contest, bool hound, double snr = -99)
 {
+    {   // rare message types need more than the -18 dB the rest needs: -10 dB
+        const int n3x = bits[71] * 4 + bits[72] * 2 + bits[73], i3x = bits[74] * 4 + bits[75] * 2 + bits[76];
+        const bool rare = i3x == 3 || i3x == 5 || (i3x == 0 && n3x != 0);
+        if (rare && snr >= -10) return true;
+        if (!rare && snr >= -18) return true;
+    }
     const int n3 = bits[71] * 4 + bits[72] * 2 + bits[73], i3 = bits[74] * 4 + bits[75] * 2 + bits[76];
     if (!contest && (i3 == 3 || i3 == 5 || (i3 == 0 && (n3 == 3 || n3 == 4)))) return false;   // contest exchanges
     if (!hound && i3 == 0 && n3 == 1) return false;                                            // Fox's multi-answers
