@@ -1056,10 +1056,20 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         return std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == m; });
     };
     // One pass: candidates on the audio as it now is, decoded in parallel, then subtracted in order (as jt9).
-    auto pass = [&](int imetric, int passNo) {
-        const Spectrum sp = spectrum(dd.data());
+    // gate > 0: decode on the slot's first `gate` samples only (jt9 decodes at 11.8 s too, before late interference)
+    auto pass = [&](int imetric, int passNo, int gate = 0) {
+        std::vector<float> gated;
+        if (gate > 0) {
+            gated = dd;
+            std::fill(gated.begin() + gate, gated.end(), 0.f);
+        } else if (gate < 0) {   // decode on what follows the first -gate samples
+            gated = dd;
+            std::fill(gated.begin(), gated.begin() - gate, 0.f);
+        }
+        const float* src = gate != 0 ? gated.data() : dd.data();
+        const Spectrum sp = spectrum(src);
         const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
-        const Big big(dd.data());
+        const Big big(src);
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
         if (std::getenv("FT8DEC_TRACEALL"))
@@ -1168,6 +1178,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         const int nc = removeCarriers(dd.data(), opt.lowHz, opt.highHz);
         if (std::getenv("FT8DEC_DEBUG")) std::fprintf(stderr, "slot %ld: %d carriers removed\n", slot, nc);
     }
+    if (opt.earlyPass && opt.depth >= 2) pass(1, 41, 41 * 3456);
+    if (opt.latePass && opt.depth >= 2) pass(1, 42, -42000);
     const int npass = opt.depth == 1 ? 2 : 3;
     for (int ipass = 1; ipass <= npass; ++ipass) {
         if (ipass == 3 && out.empty()) continue;

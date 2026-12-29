@@ -215,6 +215,8 @@ int main(int argc, char** argv)
     if (const char* e = std::getenv("FT8DEC_A8")) s.opt.a8 = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_CARRIERS")) s.opt.carriers = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_COMBINE")) s.opt.combine = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_EARLY")) s.opt.earlyPass = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_LATE")) s.opt.latePass = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_DEEP")) s.opt.deep = std::atoi(e) != 0;
     envNum("FT8DEC_DEEP_SYNC", s.opt.deepSync);
     envNum("FT8DEC_DEEP_HARD", s.opt.deepMaxHard);
