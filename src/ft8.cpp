@@ -675,6 +675,28 @@ void parallel(int n, int threads, F&& fn)
     for (auto& t : pool) t.join();
 }
 
+// ---- plausibility of weak decodes ------------------------------------------------------------------------------------
+// Beyond WSJT-X 3.0.2. On noise almost every false decode is a message nobody sends at that level: a rare message type,
+// "R" with a grid, a callsign no country issues. Only weak decodes are held to this; strong ones always pass.
+
+bool isGrid4(const std::string& g);
+std::vector<std::string> words(const std::string& m);
+
+bool plausibleWeak(const std::string& m, const uint8_t* bits, const Ft8Options& opt)
+{
+    const int n3 = bits[71] * 4 + bits[72] * 2 + bits[73], i3 = bits[74] * 4 + bits[75] * 2 + bits[76];
+    if (!opt.contest && (i3 == 3 || i3 == 5 || (i3 == 0 && (n3 == 3 || n3 == 4)))) return false;   // contest exchanges
+    if (!opt.hound && i3 == 0 && n3 == 1) return false;                                            // Fox's multi-answers
+    if (i3 == 0 && (n3 == 5 || n3 == 6)) return false;                                             // telemetry, WSPR
+    const auto w = words(m);
+    if (w.size() == 4 && w[2] == "R" && isGrid4(w[3])) return false;
+    for (const auto& c : w) {
+        if (c == "<...>" && i3 == 4) return false;
+        if (c.size() >= 3 && (c[0] == '0' || c[0] == '1') && std::isalpha((unsigned char)c[1])) return false;
+    }
+    return true;
+}
+
 // ---- a7: the next message of a station heard in the same sequence 30 s ago (ft8_a7.f90) ------------------------------
 
 std::vector<std::string> words(const std::string& m)
@@ -871,6 +893,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             bool ok = false;
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
             if (!ok || known(m)) continue;
+            if (opt.weakCheck && snr < opt.weakBelow && !plausibleWeak(m, t.bits.data(), opt)) continue;
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
