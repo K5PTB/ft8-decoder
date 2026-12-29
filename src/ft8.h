@@ -40,7 +40,7 @@ struct Ft8Options {
     int deepSync = 9;
     int deepMaxHard = 36;
     bool earlyPass = true; // first a pass on the first 11.8 s, as jt9 does at its early stage
-    bool latePass = false; // a pass without the first 3.5 s
+    bool latePass = true;  // a pass without the first 3.5 s
     bool carriers = true;  // steady carriers are taken out before decoding
     bool weakCheck = true; // weak decodes must be plausible messages (see plausibleWeak)
     double weakBelow = -18;
