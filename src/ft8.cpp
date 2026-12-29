@@ -992,6 +992,9 @@ A7Try a7Decode(const Big& big, const A7Entry& e, const Ft8Options& opt)
         if (dm < best) { second = best; best = dm; bh = &h; bhard = hard; }
         else if (dm < second) second = dm;
     }
+    if (std::getenv("FT8DEC_A7DEBUG"))
+        std::fprintf(stderr, "a7 try %s %s %s at %.1f Hz %.2f s: nsync %d, best %.1f (%s), second %.1f\n", e.c1.c_str(),
+                     e.c2.c_str(), e.grid.c_str(), e.hz, e.dt, F.nsync, best, bh ? bh->text.c_str() : "-", second);
     if (!bh || best > 100.f || second / std::max(best, 1e-6f) < 1.3f) return r;
     if (bh->text.compare(0, 6, "QU1RK ") == 0) return r;
     if (bh->text.compare(0, 3, "CQ ") == 0 && e.grid.empty()) return r;
@@ -1019,6 +1022,30 @@ struct Ft8Decoder::Impl {
 Ft8Decoder::Ft8Decoder() : d(new Impl) {}
 Ft8Decoder::~Ft8Decoder() = default;
 
+// The noise for reported SNRs, per bin and per input sample in 6000 Hz: the slot's mean power in each bin once every
+// decode is subtracted, then a low point of those within 300 Hz. As jt9's baseline (the lower envelope of the slot's
+// mean spectrum), and unlike the decoder's own noise estimate (a 10% point over time, robust to stations but low in
+// band noise that comes and goes), it counts crashes and fading noise as WSJT-X does.
+std::vector<float> reportNoise(const float* residual)
+{
+    const Spectrum sp = spectrum(residual);
+    static const double pct = [] { const char* e = std::getenv("FT8DEC_SNR_PCT"); return e ? std::atof(e) : 0.3; }();
+    std::vector<float> q(NH1), w, noise(NH1);
+    for (int i = 1; i <= NH1; ++i) {
+        double sum = 0;
+        for (int m = 1; m <= NHSYM; ++m) sum += sp.at(i, m);
+        q[i - 1] = float(sum / NHSYM * 90000.0 / NSPS);
+    }
+    for (int i = 0; i < NH1; ++i) {
+        w.clear();
+        for (int k = std::max(0, i - 96); k <= std::min(NH1 - 1, i + 96); ++k) w.push_back(q[k]);
+        const size_t at = std::min(w.size() - 1, size_t(w.size() * pct));
+        std::nth_element(w.begin(), w.begin() + at, w.end());
+        noise[i] = w[at];
+    }
+    return noise;
+}
+
 std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st)
 {
     std::vector<float> dd(audio, audio + NMAX);
@@ -1041,6 +1068,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         int nstart;
         double snr;
         Model model;
+        double power = 0;   // fitted signal power, per input sample
     };
     std::vector<Sig> sigs;   // everything subtracted, duplicates included
     const float syncmin = opt.depth <= 2 ? 2.1f : 1.3f;
@@ -1049,6 +1077,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         const double p = subtract(dd.data(), tone, f0, g.nstart, 4000, opt.refine ? &g.model : nullptr);
         const int bin = std::clamp(nint((f0 + 22) / kDf) - 1, 0, NH1 - 1);
         g.snr = 10 * std::log10(std::max(p, 1e-12) / (std::max(sp.noise[bin], 1e-12f) * 2500.0 / 6000.0));
+        g.power = p;
         sigs.push_back(std::move(g));
         return sigs.back().snr;
     };
@@ -1139,6 +1168,8 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         const Spectrum sp = spectrum(dd.data());
         const Big big(dd.data());
         std::vector<A7Try> tries(prev.size());
+        if (std::getenv("FT8DEC_A7DEBUG"))
+            for (const auto& e : prev) std::fprintf(stderr, "a7 entry %s %s %s %.1f Hz%s\n", e.c1.c_str(), e.c2.c_str(), e.grid.c_str(), e.hz, e.used ? " (used)" : "");
         parallel(int(prev.size()), threads, [&](int i) {
             if (!prev[i].used) tries[i] = a7Decode(big, prev[i], opt);
         });
@@ -1286,6 +1317,35 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         for (size_t i = 0; i < cands.size(); ++i)
             if (keep[i]) d->left[seq].push_back(std::move(fronts[i]));
         d->leftSlot[seq] = slot;
+    }
+    // Reported SNRs, against the noise left in the slot (the decoder's gates above keep their own estimate)
+    if (!out.empty()) {
+        const std::vector<float> noise = reportNoise(dd.data());
+        // Noise in the fit, against the noise in 2500 Hz: 2 |a|^2 of the amplitude, averaged over 60-sample blocks and
+        // then a cos^2 window of 4000 samples (subtract's nfilt), so 2 / 60 * sum w^2 / (sum w)^2, times 6000 / 2500.
+        static const double fitNoise = [] {
+            const double hw = 4000 / 2.0 / 60;
+            double s1 = 0, s2 = 0;
+            for (int j = -int(hw); j <= int(hw); ++j) {
+                const double w = std::pow(std::cos(M_PI * j / (2 * hw)), 2);
+                s1 += w;
+                s2 += w * w;
+            }
+            const char* e = std::getenv("FT8DEC_SNR_FITNOISE");
+            return e ? std::atof(e) : 2.0 / 60 * s2 / (s1 * s1) * 6000.0 / 2500.0;
+        }();
+        for (Ft8Decode& r : out) {
+            const int nstart = nint((r.dt + 0.5) * 12000);
+            const Sig* g = nullptr;
+            for (const Sig& x : sigs)
+                if (std::fabs(x.f0 - r.hz) < 0.01 && std::abs(x.nstart - nstart) <= 1) { g = &x; break; }
+            if (!g) continue;
+            const int bin = std::clamp(nint((g->f0 + 22) / kDf) - 1, 0, NH1 - 1);
+            // the fitted power holds the noise the smoothed amplitude lets through: take it off (jt9's "- 1")
+            const double ratio = g->power / (std::max(noise[bin], 1e-12f) * 2500.0 / 6000.0) - fitNoise;
+            const double snr = 10 * std::log10(std::max(ratio, 1e-3));
+            r.snr = std::max(r.ap == 8 ? -30 : -25, nint(snr));
+        }
     }
     d->a7[seq] = now;
     d->a7Slot[seq] = slot;
