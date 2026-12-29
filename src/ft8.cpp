@@ -1072,6 +1072,10 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         now.push_back(e);
     };
     Ctx ctx{&opt, &st, apset(st)};
+    // An early stage makes no decode that assumes the message is for the operator (AP types 2-6): with the end of
+    // the slot missing they came out false (bench, 2026-12-29: 5 early-only, all false, as K5PTB GU1BLT AJ17 in
+    // noise). The final stage tries them on the whole slot. a8 (the QSO's expected messages) still runs.
+    if (early) ctx.ap.haveMy = false;
     const int threads = opt.threads > 0 ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
     std::vector<Ft8Decode> out;
     struct Sig {

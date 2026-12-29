@@ -48,6 +48,17 @@ for what, ok in [("a7 decodes a CQ: CQ W6ING FM07 at 011500", ("011500", "CQ W6I
                  ("no false AP decode naming K5PTB", not any("K5PTB" in m for _, m in got))]:
     print(f"{'ok  ' if ok else 'FAIL'} {what}")
     bad += not ok
+# The early stages make no decode assuming the message is for the operator: on the bench's noise slot 6 the 41 stage
+# made K5PTB GU1BLT AJ17 (0.1-3ae7ac8). FT8DEC_STAGES runs the stages on a file as live audio would.
+noise6 = os.path.expanduser("~/ft8-bench/data/tune-full/noise-FT8/6.wav")
+if os.path.exists(noise6):
+    out = subprocess.run([P], input=H + cfg(mode="FT8", depth=3, mycall="K5PTB", mygrid="EM13", rxfreq=1500, ft8_ap_on=True) +
+                         fr(1, wave.open(noise6).readframes(180000)), capture_output=True, timeout=120,
+                         env=dict(os.environ, FT8DEC_STAGES="1")).stdout.decode().splitlines()
+    early = [l["message"] for l in map(json.loads, out) if l["t"] == "decode"]
+    ok = not any("K5PTB" in m for m in early)
+    print(f"{'ok  ' if ok else 'FAIL'} early stages: no decode naming K5PTB in pure noise ({early})")
+    bad += not ok
 # Live audio, as AetherSDR streams it: a discontinuity and a label at each period's start, small frames, the stages at
 # 41, 47 and 50 half-symbols (FT4: 21). After each stage's audio the test waits for `busy` false, as real time would
 # give the decoder time; so no stage is skipped and the result does not depend on the machine's speed.
