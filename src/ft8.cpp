@@ -806,6 +806,124 @@ Try deepDecode(const Big& big, const Cand& c, const Ctx& ctx)
     return r;
 }
 
+// ---- a8: every message the DX station may be sending the operator, against the waveform at the Rx frequency -----------
+// (ft8_a8d.f90.) Each hypothesis is correlated coherently with the whole transmission at 200 Hz, its frequency found by an
+// FFT of the product; the best one must sit within 5 Hz and look like it symbol by symbol. Both RR73 codings.
+
+struct A8Try {
+    bool ok = false;
+    std::string text;
+    std::array<int, NN> tone{};
+    double tstart = 0, f0 = 0;
+    float plog = 0;
+};
+
+A8Try a8Decode(const Big& big, const Station& st, bool bothRr73, int threads)
+{
+    A8Try r;
+    if (st.myCall.size() < 3 || st.hisCall.size() < 3 || st.hisGrid.size() < 4) return r;
+    const double f1 = st.rxHz;
+    std::vector<cf> cd(NFFT2);
+    downsample(big, f1, cd.data());
+    struct M { std::string text; std::array<uint8_t, 77> bits; };
+    std::vector<M> msgs;
+    auto add = [&](const std::string& t, bool ack) {
+        const auto p = AetherSDR::ft8Pack77(t);
+        if (!p.ok || p.undefined) return;
+        std::array<uint8_t, 77> b{};
+        for (int i = 0; i < 77; ++i) b[i] = uint8_t(p.bits[i]);
+        if (ack) {
+            if (p.i3 != 1) return;
+            for (int i = 0; i < 15; ++i) b[59 + i] = (32403 >> (14 - i)) & 1;
+        }
+        msgs.push_back({t, b});
+    };
+    const std::string base = st.myCall + " " + st.hisCall, g4 = st.hisGrid.substr(0, 4);
+    add(base, false);
+    add(base + " RRR", false);
+    add(base + " RR73", false);
+    if (bothRr73) add(base + " RR73", true);
+    add(base + " 73", false);
+    add("CQ " + st.hisCall + " " + g4, false);
+    add(base + " " + g4, false);
+    char rpt[8];
+    for (int s = -30; s <= 30; ++s) {
+        std::snprintf(rpt, sizeof rpt, "%+03d", s);
+        add(base + " " + rpt, false);
+        add(base + " R" + rpt, false);
+    }
+    struct Best { float spk = 0, fpk = 0; int lag = 0; };
+    std::vector<Best> best(msgs.size());
+    constexpr int NW = NN * 32;
+    parallel(int(msgs.size()), threads, [&](int m) {
+        const auto tone = tonesOf(msgs[m].bits.data());
+        const auto full = gfsk(tone.data(), NN, NSPS, 2.0, 0.0, false);
+        std::vector<cf> w(NW), p(NFFT2);
+        for (int i = 0; i < NW; ++i) w[i] = full[size_t(i) * 60];
+        Best b;
+        auto at = [&](int lag) {
+            std::fill(p.begin(), p.end(), cf(0, 0));
+            for (int i = 0; i < NW; ++i) {
+                const int j = i + lag + 100;
+                if (j >= 0 && j < NFFT2) p[i] = cd[j] * std::conj(w[i]);
+            }
+            fftc(p.data(), NFFT2, true);
+            std::vector<float> sp(NFFT2);
+            for (int i = 0; i < NFFT2; ++i) sp[i] = std::norm(p[i]);
+            for (int i = 0; i < NFFT2; ++i) {   // 1-2-1 smoothing
+                const float v = 0.25f * sp[(i + NFFT2 - 1) % NFFT2] + 0.5f * sp[i] + 0.25f * sp[(i + 1) % NFFT2];
+                if (v > b.spk) { b.spk = v; b.lag = lag; b.fpk = (i <= NFFT2 / 2 ? i : i - NFFT2) * 200.f / NFFT2; }
+            }
+        };
+        for (int lag = -200; lag <= 200; lag += 4) at(lag);
+        const int c = b.lag;
+        for (int lag = c - 8; lag <= c + 8; ++lag) at(lag);
+        best[m] = b;
+    });
+    int bm = 0;
+    for (size_t m = 1; m < msgs.size(); ++m)
+        if (best[m].spk > best[bm].spk) bm = int(m);
+    const Best& b = best[bm];
+    if (std::fabs(b.fpk) > 5.f) return r;
+    // symbol by symbol, retuned to the found frequency
+    const auto tone = tonesOf(msgs[bm].bits.data());
+    double plog = 0, ssync = 0, ssig = 0, sbig = 0;
+    int nhard = 0, nsum = 0;
+    const int i00 = b.lag + 100;
+    std::array<cf, 32> sym;
+    for (int k = 0; k < NN; ++k) {
+        const int i0 = 32 * k + i00;
+        for (int i = 0; i < 32; ++i) {
+            const int j = i0 + i;
+            const double ph = -2 * M_PI * b.fpk * j / 200.0;
+            sym[i] = (j >= 0 && j < NFFT2) ? cd[j] * cf(float(std::cos(ph)), float(std::sin(ph))) : cf(0, 0);
+        }
+        fftc(sym.data(), 32, true);
+        std::array<float, 8> s8;
+        float tot = 0;
+        for (int t = 0; t < 8; ++t) tot += s8[t] = std::norm(sym[t]);
+        if (tot > 0) { plog += std::log(s8[tone[k]] / tot); ++nsum; }
+        const int pk = int(std::max_element(s8.begin(), s8.end()) - s8.begin());
+        if (pk != tone[k]) ++nhard;
+        const bool sync = k < 7 || (k >= 36 && k < 43) || k >= 72;
+        (sync ? ssync : ssig) += s8[tone[k]];
+        sbig += s8[pk];
+    }
+    if (nsum < NN) plog += (NN - nsum) * std::log(0.125);
+    const double sigobig = sbig > 0 ? (ssync + ssig) / sbig : 0;
+    if (nhard > 54 || plog < -159 || sigobig < 0.71) return r;
+    r.ok = true;
+    r.text = msgs[bm].text;
+    r.tone = tone;
+    r.plog = float(plog);
+    double ts = 0, f0 = 0;
+    fitSignal(cd.data(), tone, i00, f1, ts, f0);
+    // fitSignal starts from i00 and fits the frequency offset itself
+    r.tstart = ts;
+    r.f0 = f0;
+    return r;
+}
+
 // One subtracted signal: what was taken out of the audio, so that it can be put back and fitted again.
 struct Model {
     int nstart = 0;
@@ -1060,6 +1178,24 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         refine();
         const int n = pass(2, 4 + k) + a7();
         if (n == 0) break;
+    }
+    if (opt.ap && opt.a8 && st.hisCall.size() >= 3 && st.hisGrid.size() >= 4 &&
+        std::none_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message.find(st.hisCall) != std::string::npos; })) {
+        const Spectrum sp = spectrum(dd.data());
+        const Big big(dd.data());
+        const A8Try t = a8Decode(big, st, opt.bothRr73, threads);
+        if (t.ok && !known(t.text)) {
+            const double snr = take(t.tone, t.f0, t.tstart, sp);
+            Ft8Decode r;
+            r.message = t.text;
+            r.snr = std::max(-30, nint(snr));
+            r.dt = float(t.tstart - 0.5);
+            r.hz = float(t.f0);
+            r.ap = 8;
+            r.pass = 85;
+            out.push_back(r);
+            remember(r.message, r.dt, r.hz);
+        }
     }
     if (opt.deep) {
         const Spectrum sp = spectrum(dd.data());
