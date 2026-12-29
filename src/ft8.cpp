@@ -1,0 +1,610 @@
+// FT8 receive; see ft8.h. Derived from WSJT-X (GPL-3.0); WSJT-X and its modes are Copyright (C) 2001-2026 by Joseph
+// Taylor, K1JT, and other members of the WSJT Development Group.
+#include "ft8.h"
+
+#include "Ft8Pack77.h"
+#include "dsp.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <numeric>
+#include <thread>
+
+namespace dec {
+namespace {
+
+constexpr int NMAX = 180000, NSPS = 1920, NN = 79, NFFT1 = 3840, NH1 = 1920, NSTEP = 480, NHSYM = 372, JZ = 62;
+constexpr int NP2 = 2812, NBIG = 192000, NFFT2 = 3200, NFRAME = NSPS * NN;
+constexpr int icos7[7] = {3, 1, 4, 0, 6, 5, 2};
+constexpr int gray[8] = {0, 1, 3, 2, 5, 6, 4, 7};
+constexpr float kDf = 12000.f / NFFT1, kTstep = NSTEP / 12000.f;
+
+int nint(double x) { return int(std::lround(x)); }
+
+struct Cand {
+    float hz, dt, sync;
+};
+
+// ---- candidates (sync8.f90) ----------------------------------------------------------------------------------------
+
+struct Spectrum {
+    std::vector<float> s;      // s[(m-1)*NH1 + (i-1)], bin i (3.125 Hz), quarter-symbol step m
+    std::vector<float> noise;  // per bin: the noise variance of one input sample
+    float at(int i, int m) const { return s[size_t(m - 1) * NH1 + (i - 1)]; }
+};
+
+Spectrum spectrum(const float* dd)
+{
+    Spectrum sp;
+    sp.s.assign(size_t(NH1) * NHSYM, 0.f);
+    std::vector<float> x(NFFT1);
+    std::vector<cf> cx(NFFT1 / 2 + 1);
+    for (int j = 1; j <= NHSYM; ++j) {
+        const int ia = (j - 1) * NSTEP;
+        for (int i = 0; i < NSPS; ++i) x[i] = dd[ia + i] / 300.f;
+        std::fill(x.begin() + NSPS, x.end(), 0.f);
+        fftr(x.data(), NFFT1, cx.data());
+        for (int i = 1; i <= NH1; ++i) sp.s[size_t(j - 1) * NH1 + (i - 1)] = std::norm(cx[i]);
+    }
+    // Noise: the 10% point over time of each bin, as an exponential variable's mean, smoothed across 50 Hz.
+    std::vector<float> q(NH1), col(NHSYM);
+    for (int i = 1; i <= NH1; ++i) {
+        for (int m = 1; m <= NHSYM; ++m) col[m - 1] = sp.at(i, m);
+        std::nth_element(col.begin(), col.begin() + NHSYM / 10, col.end());
+        q[i - 1] = col[NHSYM / 10] / 0.10536f * 90000.f / NSPS;
+    }
+    sp.noise.resize(NH1);
+    for (int i = 0; i < NH1; ++i) {
+        std::vector<float> w;
+        for (int k = std::max(0, i - 8); k <= std::min(NH1 - 1, i + 8); ++k) w.push_back(q[k]);
+        std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+        sp.noise[i] = w[w.size() / 2];
+    }
+    return sp;
+}
+
+std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin, int nfqso, int maxcand)
+{
+    const int ia = std::max(1, nint(nfa / kDf)), ib = nint(nfb / kDf);
+    const int jstrt = int(0.5f / kTstep);
+    const int iz = ib - ia + 1;
+    if (iz < 1) return {};
+    std::vector<float> red(NH1 + 1, 0.f), red2(NH1 + 1, 0.f);
+    std::vector<int> jpeak(NH1 + 1, 0), jpeak2(NH1 + 1, 0);
+    std::vector<float> row(2 * JZ + 1);
+    for (int i = ia; i <= ib; ++i) {
+        for (int j = -JZ; j <= JZ; ++j) {
+            float ta = 0, tb = 0, tc = 0, t0a = 0, t0b = 0, t0c = 0;
+            for (int n = 0; n <= 6; ++n) {
+                const int m = j + jstrt + 4 * n;
+                auto all = [&](int mm) {
+                    float t = 0;
+                    for (int q = 0; q <= 6; ++q) t += sp.at(i + 2 * q, mm);
+                    return t;
+                };
+                if (m >= 1 && m <= NHSYM) {
+                    ta += sp.at(i + 2 * icos7[n], m);
+                    t0a += all(m);
+                }
+                tb += sp.at(i + 2 * icos7[n], m + 144);
+                t0b += all(m + 144);
+                if (m + 288 <= NHSYM) {
+                    tc += sp.at(i + 2 * icos7[n], m + 288);
+                    t0c += all(m + 288);
+                }
+            }
+            float t = ta + tb + tc, t0 = (t0a + t0b + t0c - t) / 6.f;
+            const float abc = t / t0;
+            t = tb + tc;
+            t0 = (t0b + t0c - t) / 6.f;
+            const float bc = t / t0;
+            row[j + JZ] = std::max(abc, bc);
+        }
+        int b1 = -13, b2 = -JZ;
+        for (int j = -13; j <= 13; ++j)
+            if (row[j + JZ] > row[b1 + JZ]) b1 = j;
+        for (int j = -JZ; j <= JZ; ++j)
+            if (row[j + JZ] > row[b2 + JZ]) b2 = j;
+        jpeak[i] = b1;
+        red[i] = row[b1 + JZ];
+        jpeak2[i] = b2;
+        red2[i] = row[b2 + JZ];
+    }
+    std::vector<int> o1(iz), o2(iz);
+    std::iota(o1.begin(), o1.end(), 0);
+    std::iota(o2.begin(), o2.end(), 0);
+    std::stable_sort(o1.begin(), o1.end(), [&](int a, int b) { return red[ia + a] < red[ia + b]; });
+    std::stable_sort(o2.begin(), o2.end(), [&](int a, int b) { return red2[ia + a] < red2[ia + b]; });
+    const int npct = nint(0.40 * iz);
+    if (npct < 1) return {};
+    const float base = red[ia + o1[npct - 1]], base2 = red2[ia + o2[npct - 1]];
+    for (int i = ia; i <= ib; ++i) {
+        red[i] /= base;
+        red2[i] /= base2;
+    }
+    std::vector<Cand> c0;
+    for (int i = 1; i <= std::min(1000, iz); ++i) {
+        const int n = ia + o1[iz - i];
+        if (int(c0.size()) >= 1000) break;
+        if (red[n] >= syncmin && !std::isnan(red[n])) c0.push_back({n * kDf, (jpeak[n] - 0.5f) * kTstep, red[n]});
+        if (jpeak2[n] == jpeak[n]) continue;
+        if (int(c0.size()) >= 1000) break;
+        if (red2[n] >= syncmin && !std::isnan(red2[n])) c0.push_back({n * kDf, (jpeak2[n] - 0.5f) * kTstep, red2[n]});
+    }
+    for (size_t i = 1; i < c0.size(); ++i)
+        for (size_t j = 0; j < i; ++j) {
+            const float fd = std::fabs(c0[i].hz) - std::fabs(c0[j].hz), td = std::fabs(c0[i].dt - c0[j].dt);
+            if (std::fabs(fd) < 4.f && td < 0.04f) {
+                if (c0[i].sync >= c0[j].sync) c0[j].sync = 0;
+                else c0[i].sync = 0;
+            }
+        }
+    std::vector<int> ord(c0.size());
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return c0[a].sync < c0[b].sync; });
+    std::vector<Cand> out;
+    for (auto& c : c0)
+        if (std::fabs(c.hz - nfqso) <= 10.f && c.sync >= syncmin) {
+            out.push_back(c);
+            c.sync = 0;
+        }
+    for (int i = int(ord.size()) - 1; i >= 0; --i) {
+        const Cand& c = c0[ord[i]];
+        if (c.sync >= syncmin) {
+            out.push_back(c);
+            if (int(out.size()) >= maxcand) break;
+        }
+    }
+    return out;
+}
+
+// ---- down-conversion and fine sync (ft8_downsample.f90, sync8d.f90) -------------------------------------------------
+
+struct Big {
+    std::vector<cf> cx;   // NBIG/2+1 bins of the slot
+    explicit Big(const float* dd)
+    {
+        std::vector<float> x(NBIG, 0.f);
+        std::memcpy(x.data(), dd, NMAX * sizeof(float));
+        cx.resize(NBIG / 2 + 1);
+        fftr(x.data(), NBIG, cx.data());
+    }
+};
+
+void downsample(const Big& b, double f0, cf* c1)
+{
+    static const auto taper = [] {
+        std::array<float, 101> t{};
+        for (int i = 0; i <= 100; ++i) t[i] = 0.5f * (1 + std::cos(i * M_PI / 100));
+        return t;
+    }();
+    const double df = 12000.0 / NBIG, baud = 12000.0 / NSPS;
+    const int i0 = nint(f0 / df), it = std::min(nint((f0 + 8.5 * baud) / df), NBIG / 2),
+              ib = std::max(1, nint((f0 - 1.5 * baud) / df));
+    std::vector<cf> t(NFFT2, cf(0, 0));
+    int k = 0;
+    for (int i = ib; i <= it && k < NFFT2; ++i) t[k++] = b.cx[i];
+    for (int i = 0; i <= 100; ++i) t[i] *= taper[100 - i];
+    for (int i = 0; i <= 100; ++i) t[k - 1 - 100 + i] *= taper[i];
+    const int sh = ((i0 - ib) % NFFT2 + NFFT2) % NFFT2;
+    for (int m = 0; m < NFFT2; ++m) c1[m] = t[(m + sh) % NFFT2];
+    fftc(c1, NFFT2, false);
+    const float fac = float(1.0 / std::sqrt(double(NBIG) * NFFT2));
+    for (int m = 0; m < NFFT2; ++m) c1[m] *= fac;
+}
+
+const std::array<std::array<cf, 32>, 7>& csync()
+{
+    static const auto c = [] {
+        std::array<std::array<cf, 32>, 7> a{};
+        for (int i = 0; i < 7; ++i)
+            for (int j = 0; j < 32; ++j) {
+                const double ph = 2 * M_PI * icos7[i] * j / 32.0;
+                a[i][j] = cf(float(std::cos(ph)), float(std::sin(ph)));
+            }
+        return a;
+    }();
+    return c;
+}
+
+float sync8d(const cf* cd0, int i0, const cf* twk)
+{
+    float sync = 0;
+    for (int i = 0; i < 7; ++i) {
+        std::array<cf, 32> c = csync()[i];
+        if (twk)
+            for (int j = 0; j < 32; ++j) c[j] *= twk[j];
+        for (int a = 0; a < 3; ++a) {
+            const int i1 = i0 + i * 32 + a * 36 * 32;
+            if (i1 < 0 || i1 + 31 > NP2 - 1) continue;
+            cf z(0, 0);
+            for (int j = 0; j < 32; ++j) z += cd0[i1 + j] * std::conj(c[j]);
+            sync += std::norm(z);
+        }
+    }
+    return sync;
+}
+
+// ---- tones, a priori information ----------------------------------------------------------------------------------
+
+std::array<int, NN> tonesOf(const uint8_t* bits77)
+{
+    const Bits174 cw = encode(bits77);
+    std::array<int, NN> t{};
+    for (int i = 0; i < 7; ++i) t[i] = t[36 + i] = t[72 + i] = icos7[i];
+    int k = 7;
+    for (int j = 0; j < 58; ++j) {
+        if (j == 29) k += 7;
+        t[k++] = gray[cw[3 * j] * 4 + cw[3 * j + 1] * 2 + cw[3 * j + 2]];
+    }
+    return t;
+}
+
+struct ApInfo {
+    bool haveMy = false, haveDx = false;
+    std::array<int8_t, 58> sym{};   // +-1: my call (1..29) and DX call (30..58) as "MYCALL DXCALL RRR" packs them
+};
+
+ApInfo apset(const Station& st)
+{
+    ApInfo a;
+    if (st.myCall.size() < 3) return a;
+    const bool noDx = st.hisCall.size() < 3;
+    const std::string msg = st.myCall + " " + (noDx ? std::string("KA1ABC") : st.hisCall) + " RRR";
+    auto r = AetherSDR::ft8Pack77(msg);
+    auto r2 = AetherSDR::ft8Pack77("<" + st.myCall + "> " + (noDx ? std::string("KA1ABC") : st.hisCall) + " RRR");
+    if (!(r.ok && r.i3 == 1 && r.echo == msg)) {
+        if (r2.ok && r2.i3 == 1) r = r2;   // a nonstandard call of mine travels as its hash
+        else return a;
+    }
+    for (int i = 0; i < 58; ++i) a.sym[i] = int8_t(2 * r.bits[i] - 1);
+    a.haveMy = true;
+    a.haveDx = !noDx;
+    return a;
+}
+
+constexpr int8_t kCq[29] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+constexpr int8_t kRrr[19] = {0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1};
+constexpr int8_t k73[19] = {0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1};
+constexpr int8_t kRr73[19] = {0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 0, 1, 0, 0, 1};       // grid "RR73" (WSJT-X 3.0)
+constexpr int8_t kRr73Ack[19] = {0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1};    // acknowledgement (3.3)
+constexpr int kApPasses[6] = {2, 2, 2, 4, 4, 3};
+constexpr int kApTypes[6][4] = {{1, 2, 0, 0}, {2, 3, 0, 0}, {2, 3, 0, 0}, {3, 4, 5, 6}, {3, 4, 5, 6}, {3, 1, 2, 0}};
+
+// ---- one candidate (ft8b.f90) -------------------------------------------------------------------------------------
+
+struct Ctx {
+    const Ft8Options* opt;
+    const Station* st;
+    ApInfo ap;
+};
+
+struct Try {
+    bool ok = false;
+    std::array<uint8_t, 77> bits{};
+    std::array<int, NN> tone{};
+    double f1 = 0;
+    int ibest = 0, nsync = 0, ap = 0, hard = 0, pass = 0;
+    float dmin = 0;
+};
+
+void normalize(std::array<float, 174>& b)
+{
+    double s = 0, s2 = 0;
+    for (float v : b) { s += v; s2 += double(v) * v; }
+    const double av = s / 174, var = s2 / 174 - av * av;
+    const float sig = float(var > 0 ? std::sqrt(var) : std::sqrt(s2 / 174));
+    if (sig > 0)
+        for (float& v : b) v /= sig;
+}
+
+bool acceptable(const uint8_t* bits)
+{
+    int n3 = bits[71] * 4 + bits[72] * 2 + bits[73], i3 = bits[74] * 4 + bits[75] * 2 + bits[76];
+    if (i3 > 5 || (i3 == 0 && n3 > 6) || (i3 == 0 && n3 == 2)) return false;
+    thread_local AetherSDR::Ft8HashBook scratch;
+    bool ok = false;
+    const std::string m = AetherSDR::ft8Unpack77(scratch, std::vector<int>(bits, bits + 77), ok);
+    if (!ok || m.find("/R") != std::string::npos || m.compare(0, 4, "TU; ") == 0)
+        if (i3 >= 1 && i3 <= 3) return false;   // ncontest 0
+    return ok;
+}
+
+Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
+{
+    Try r;
+    const Ft8Options& opt = *ctx.opt;
+    std::vector<cf> cd0(NFFT2);
+    double f1 = cand.hz;
+    downsample(big, f1, cd0.data());
+    const int i0 = nint((cand.dt + 0.5) * 200);
+    float smax = 0;
+    int ibest = 0;
+    for (int idt = i0 - 10; idt <= i0 + 10; ++idt) {
+        const float s = sync8d(cd0.data(), idt, nullptr);
+        if (s > smax) { smax = s; ibest = idt; }
+    }
+    smax = 0;
+    double delfbest = 0;
+    std::array<cf, 32> tw;
+    for (int ifr = -5; ifr <= 5; ++ifr) {
+        const double delf = ifr * 0.5;
+        for (int j = 0; j < 32; ++j) {
+            const double ph = 2 * M_PI * delf * j / 200.0;
+            tw[j] = cf(float(std::cos(ph)), float(std::sin(ph)));
+        }
+        const float s = sync8d(cd0.data(), ibest, tw.data());
+        if (s > smax) { smax = s; delfbest = delf; }
+    }
+    f1 += delfbest;
+    downsample(big, f1, cd0.data());
+    float ss[9];
+    for (int k = 0; k < 9; ++k) ss[k] = sync8d(cd0.data(), ibest + k - 4, nullptr);
+    ibest += int(std::max_element(ss, ss + 9) - ss) - 4;
+
+    std::array<std::array<cf, 8>, NN> cs;
+    std::array<std::array<float, 8>, NN> s8;
+    std::array<cf, 32> sym;
+    for (int k = 0; k < NN; ++k) {
+        const int i1 = ibest + k * 32;
+        if (i1 >= 0 && i1 + 31 <= NP2 - 1) std::copy(cd0.begin() + i1, cd0.begin() + i1 + 32, sym.begin());
+        else sym.fill(cf(0, 0));
+        fftc(sym.data(), 32, true);
+        for (int t = 0; t < 8; ++t) {
+            cs[k][t] = sym[t] / 1000.f;
+            s8[k][t] = std::abs(sym[t]);
+        }
+    }
+    int nsync = 0;
+    for (int k = 0; k < 7; ++k)
+        for (int a = 0; a < 3; ++a) {
+            const auto& v = s8[k + 36 * a];
+            if (int(std::max_element(v.begin(), v.end()) - v.begin()) == icos7[k]) ++nsync;
+        }
+    int syncmin = imetric == 2 ? 7 : 6;
+    if (opt.depth <= 2) syncmin = 8;
+    if (nsync <= syncmin) return r;
+
+    std::array<float, 174> ma{}, mb{}, mc{}, md{}, me{};
+    std::array<float, 512> s2;
+    for (int nsym = 1; nsym <= 3; ++nsym) {
+        const int nt = 1 << (3 * nsym), ibmax = nsym == 1 ? 2 : nsym == 2 ? 5 : 8;
+        for (int ihalf = 1; ihalf <= 2; ++ihalf)
+            for (int k = 1; k <= 29; k += nsym) {
+                const int ks = (ihalf == 1 ? k + 7 : k + 43) - 1;
+                for (int i = 0; i < nt; ++i) {
+                    const int i1 = i / 64, i2 = (i & 63) / 8, i3 = i & 7;
+                    float v;
+                    if (nsym == 1) v = std::abs(cs[ks][gray[i3]]);
+                    else if (nsym == 2) v = std::abs(cs[ks][gray[i2]] + cs[ks + 1][gray[i3]]);
+                    else v = std::abs(cs[ks][gray[i1]] + cs[ks + 1][gray[i2]] + cs[ks + 2][gray[i3]]);
+                    s2[i] = imetric == 2 ? v * v : v;
+                }
+                const int i32 = (k - 1) * 3 + (ihalf - 1) * 87;   // zero based
+                for (int ib = 0; ib <= ibmax; ++ib) {
+                    const int bit = ibmax - ib;
+                    float m1 = -1e30f, m0 = -1e30f;
+                    for (int i = 0; i < nt; ++i) {
+                        if ((i >> bit) & 1) m1 = std::max(m1, s2[i]);
+                        else m0 = std::max(m0, s2[i]);
+                    }
+                    const float bm = m1 - m0;
+                    if (i32 + ib > 173) continue;
+                    if (nsym == 1) {
+                        ma[i32 + ib] = bm;
+                        const float den = std::max(m1, m0);
+                        md[i32 + ib] = den > 0 ? bm / den : 0.f;
+                    } else if (nsym == 2) {
+                        mb[i32 + ib] = bm;
+                    } else {
+                        mc[i32 + ib] = bm;
+                    }
+                }
+            }
+    }
+    for (int i = 0; i < 174; ++i) {
+        float v = ma[i];
+        if (std::fabs(mb[i]) > std::fabs(v)) v = mb[i];
+        if (std::fabs(mc[i]) > std::fabs(v)) v = mc[i];
+        me[i] = v;
+    }
+    for (auto* m : {&ma, &mb, &mc, &md, &me}) {
+        normalize(*m);
+        for (float& v : *m) v *= 2.83f;
+    }
+
+    const Station& st = *ctx.st;
+    const int prog = std::clamp(st.progress, 0, 5);
+    int npasses = 5;
+    if (opt.ap) npasses = opt.apCqOnly ? 7 : 5 + 2 * kApPasses[prog];
+    struct Pass {
+        const std::array<float, 174>* llr;
+        int type;
+        bool ack;
+    };
+    std::vector<Pass> passes = {{&ma, 0, false}, {&mb, 0, false}, {&mc, 0, false}, {&md, 0, false}, {&me, 0, false}};
+    for (int ip = 6; ip <= npasses; ++ip) {
+        const int type = opt.apCqOnly ? 1 : kApTypes[prog][(ip - 4) / 2 - 1];
+        passes.push_back({(ip - 5) % 2 == 1 ? &ma : &mc, type, false});
+        if (type == 6 && opt.bothRr73) passes.push_back({(ip - 5) % 2 == 1 ? &ma : &mc, type, true});
+    }
+    const int napwid = opt.apWidthHz;
+    int passNo = 0;
+    for (const Pass& p : passes) {
+        ++passNo;
+        Llr llr;
+        std::copy(p.llr->begin(), p.llr->end(), llr.begin());
+        std::array<uint8_t, 174> apmask{};
+        if (p.type > 0) {
+            const int t = p.type;
+            if (t >= 3 && std::fabs(f1 - st.rxHz) > napwid && std::fabs(f1 - st.txHz) > napwid) continue;
+            if (t >= 2 && !ctx.ap.haveMy) continue;
+            if (t >= 3 && !ctx.ap.haveDx) continue;
+            float apmag = 0;
+            for (float v : llr) apmag = std::max(apmag, std::fabs(v));
+            apmag *= 1.1f;
+            auto set = [&](int i, int s) { apmask[i] = 1; llr[i] = apmag * s; };
+            if (t == 1)
+                for (int i = 0; i < 29; ++i) set(i, 2 * kCq[i] - 1);
+            if (t == 2)
+                for (int i = 0; i < 29; ++i) set(i, ctx.ap.sym[i]);
+            if (t == 3)
+                for (int i = 0; i < 58; ++i) set(i, ctx.ap.sym[i]);
+            if (t <= 3) {
+                set(74, -1); set(75, -1); set(76, 1);
+            } else {
+                for (int i = 0; i < 58; ++i) set(i, ctx.ap.sym[i]);
+                const int8_t* tail = t == 4 ? kRrr : t == 5 ? k73 : p.ack ? kRr73Ack : kRr73;
+                for (int i = 0; i < 19; ++i) set(58 + i, 2 * tail[i] - 1);
+            }
+        }
+        DecodeOptions dopt;
+        dopt.maxOsd = opt.depth == 1 ? -1 : 2;
+        dopt.osdDepth = 2;
+        const DecodeResult d = decode174(llr, apmask.data(), dopt);
+        if (!d.ok || d.hardErrors < 0 || d.hardErrors > 36) continue;
+        bool any = false;
+        for (int i = 0; i < 174; ++i) any |= d.cw[i];
+        if (!any) continue;
+        if (!acceptable(d.cw.data())) continue;
+        r.ok = true;
+        std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
+        r.tone = tonesOf(r.bits.data());
+        r.f1 = f1;
+        r.ibest = ibest;
+        r.nsync = nsync;
+        r.ap = p.type;
+        r.hard = d.hardErrors;
+        r.dmin = d.dmin;
+        r.pass = passNo;
+        return r;
+    }
+    return r;
+}
+
+// ---- subtraction (subtractft8.f90) ----------------------------------------------------------------------------------
+
+struct SubFilter {
+    static constexpr int NFILT = 4000, NF = NMAX;
+    std::vector<cf> w;
+    std::vector<float> endc;
+    SubFilter() : w(NF, cf(0, 0)), endc(NFILT / 2 + 1)
+    {
+        std::vector<double> win(NFILT + 1);
+        double sum = 0;
+        for (int j = -NFILT / 2; j <= NFILT / 2; ++j) {
+            win[j + NFILT / 2] = std::pow(std::cos(M_PI * j / NFILT), 2);
+            sum += win[j + NFILT / 2];
+        }
+        for (int j = -NFILT / 2; j <= NFILT / 2; ++j) w[(j + NF) % NF] = cf(float(win[j + NFILT / 2] / sum), 0);
+        fftc(w.data(), NF, true);
+        for (auto& v : w) v /= float(NF);
+        for (int i = 0; i <= NFILT / 2; ++i) {
+            double s = 0;
+            for (int m = i; m <= NFILT / 2; ++m) s += win[m + NFILT / 2];
+            endc[i] = float(1.0 / (1.0 - s / sum));
+        }
+    }
+};
+
+// Subtracts the signal of these tones starting at sample nstart; returns its power (input units).
+double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstart)
+{
+    static const SubFilter f;
+    const std::vector<cf> ref = gfsk(tone.data(), NN, NSPS, 2.0, f0, false);
+    std::vector<cf> c(NMAX, cf(0, 0));
+    for (int i = 0; i < NFRAME; ++i) {
+        const int j = nstart + i;
+        if (j >= 0 && j < NMAX) c[i] = dd[j] * std::conj(ref[i]);
+    }
+    fftc(c.data(), NMAX, true);
+    for (int i = 0; i < NMAX; ++i) c[i] *= f.w[i];
+    fftc(c.data(), NMAX, false);
+    for (int i = 0; i <= SubFilter::NFILT / 2; ++i) {
+        c[i] *= f.endc[i];
+        c[NFRAME - 1 - i] *= f.endc[i];
+    }
+    double p = 0;
+    int n = 0;
+    for (int i = 0; i < NFRAME; ++i) {
+        const int j = nstart + i;
+        if (j < 0 || j >= NMAX) continue;
+        dd[j] -= 2.f * (c[i] * ref[i]).real();
+        p += std::norm(c[i]);
+        ++n;
+    }
+    return n ? 2 * p / n : 0;
+}
+
+template <class F>
+void parallel(int n, int threads, F&& fn)
+{
+    if (threads <= 1 || n < 2) {
+        for (int i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    std::atomic<int> next{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < std::min(threads, n); ++t)
+        pool.emplace_back([&] {
+            for (int i; (i = next++) < n;) fn(i);
+        });
+    for (auto& t : pool) t.join();
+}
+
+}  // namespace
+
+struct Ft8Decoder::Impl {
+    AetherSDR::Ft8HashBook book;
+};
+
+Ft8Decoder::Ft8Decoder() : d(new Impl) {}
+Ft8Decoder::~Ft8Decoder() = default;
+
+std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st)
+{
+    (void)slot;
+    std::vector<float> dd(audio, audio + NMAX);
+    Ctx ctx{&opt, &st, apset(st)};
+    const int threads = opt.threads > 0 ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
+    std::vector<Ft8Decode> out;
+    const int npass = opt.depth == 1 ? 2 : 3;
+    const float syncmin = opt.depth <= 2 ? 2.1f : 1.3f;
+    for (int ipass = 1; ipass <= npass; ++ipass) {
+        const int imetric = ipass == 1 ? 1 : 2;
+        if (ipass == 3 && out.empty()) continue;
+        const Spectrum sp = spectrum(dd.data());
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
+        const Big big(dd.data());
+        std::vector<Try> tries(cands.size());
+        parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const Try& t = tries[i];
+            if (!t.ok) continue;
+            const double p = subtract(dd.data(), t.tone, t.f1, (t.ibest - 1) * 60);
+            const int bin = std::clamp(nint((t.f1 + 22) / kDf) - 1, 0, NH1 - 1);
+            const double snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
+            if (t.nsync <= 10 && snr < -25) continue;
+            bool ok = false;
+            const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
+            if (!ok) continue;
+            if (std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == m; })) continue;
+            Ft8Decode r;
+            r.message = m;
+            r.snr = std::max(-25, nint(snr));
+            r.dt = float(t.ibest / 200.0 - 0.5);
+            r.hz = float(t.f1);
+            r.ap = t.ap;
+            r.hardErrors = t.hard;
+            r.dmin = t.dmin;
+            r.pass = ipass;
+            out.push_back(r);
+        }
+    }
+    return out;
+}
+
+}  // namespace dec

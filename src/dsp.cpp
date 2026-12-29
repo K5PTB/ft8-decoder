@@ -1,0 +1,84 @@
+#include "dsp.h"
+
+#define POCKETFFT_NO_MULTITHREADING
+#include "../third_party/pocketfft_hdronly.h"
+
+#include <cmath>
+#include <map>
+#include <memory>
+#include <mutex>
+
+namespace dec {
+namespace {
+
+template <class P>
+const P& plan(size_t n)
+{
+    static std::mutex m;
+    static std::map<size_t, std::unique_ptr<P>> cache;
+    std::lock_guard<std::mutex> g(m);
+    auto& p = cache[n];
+    if (!p) p.reset(new P(n));
+    return *p;
+}
+
+}  // namespace
+
+void fftc(cf* data, size_t n, bool forward)
+{
+    plan<pocketfft::detail::pocketfft_c<float>>(n).exec(reinterpret_cast<pocketfft::detail::cmplx<float>*>(data), 1.f,
+                                                         forward);
+}
+
+void fftr(const float* in, size_t n, cf* out)
+{
+    std::vector<float> t(in, in + n);
+    plan<pocketfft::detail::pocketfft_r<float>>(n).exec(t.data(), 1.f, true);
+    out[0] = cf(t[0], 0);
+    size_t i = 1, ii = 1;
+    for (; ii + 1 < n; ++i, ii += 2) out[i] = cf(t[ii], t[ii + 1]);
+    if (ii < n) out[i] = cf(t[ii], 0);
+}
+
+std::vector<cf> gfsk(const int* tones, int nsym, int nsps, double bt, double f0, bool ft4)
+{
+    const int n = nsps;
+    const double k = M_PI * std::sqrt(2.0 / std::log(2.0)) * bt;
+    std::vector<double> p(3 * n);
+    for (int i = 0; i < 3 * n; ++i) {
+        const double x = (i - 1.5 * n) / n;
+        p[i] = 0.5 * (std::erf(k * (x + 0.5)) - std::erf(k * (x - 0.5)));
+    }
+    std::vector<double> d(size_t(nsym + 2) * n, 0.0);
+    for (int s = 0; s < nsym; ++s)
+        for (int j = 0; j < 3 * n; ++j) d[size_t(s) * n + j] += p[j] * tones[s];
+    int r;
+    size_t off = 0, len = d.size();
+    if (!ft4) {
+        for (int j = 0; j < 2 * n; ++j) {
+            d[j] += p[n + j] * tones[0];
+            d[d.size() - 2 * n + j] += p[j] * tones[nsym - 1];
+        }
+        off = n;
+        len = size_t(nsym) * n;
+        r = n / 8;
+    } else {
+        r = n;
+    }
+    std::vector<cf> w(len);
+    double ph = 0;
+    const double two = 2 * M_PI / kFs;
+    for (size_t i = 0; i < len; ++i) {
+        w[i] = cf(float(std::cos(ph)), float(std::sin(ph)));
+        ph += two * (f0 + d[off + i] * kFs / n);
+        if (ph > 1e4) ph = std::fmod(ph, 2 * M_PI);
+    }
+    for (int i = 0; i < r; ++i) {
+        const float a = float(0.5 * (1 - std::cos(M_PI * i / r)));
+        w[i] *= a;
+        w[len - 1 - i] *= a;
+    }
+    return w;
+}
+
+}  // namespace dec

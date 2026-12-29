@@ -1,0 +1,56 @@
+// FT8 receive: one 15 s slot of 12 kHz audio in, decoded messages out.
+//
+// The first stage follows WSJT-X 3.0.2's single-threaded FT8 decoder (lib/ft8_decode.f90, ft8/sync8.f90, ft8b.f90,
+// ft8_downsample.f90, sync8d.f90, subtractft8.f90; GPL-3.0, Copyright (C) 2001-2026 by Joseph Taylor, K1JT, and
+// other members of the WSJT Development Group); the code is new. What goes beyond it is switched by Ft8Options.
+#pragma once
+#include "ldpc.h"
+
+#include <array>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace dec {
+
+struct Station {
+    std::string myCall, myGrid, hisCall, hisGrid;
+    int progress = 0;      // WSJT-X's QSO progress, 0 to 5
+    int rxHz = 1500, txHz = 1500;
+};
+
+struct Ft8Options {
+    int depth = 3;
+    int lowHz = 200, highHz = 3000;
+    bool ap = true;
+    bool apCqOnly = false;
+    int apWidthHz = 75;
+    int threads = 0;       // 0: as many as the machine has
+    // Beyond WSJT-X 3.0.2:
+    bool bothRr73 = true;  // a priori decoding tries RR73 as WSJT-X 3.0 sends it and as 3.3 does
+};
+
+struct Ft8Decode {
+    std::string message;
+    int snr = 0;           // dB in 2500 Hz
+    float dt = 0;          // s, against 0.5 s into the slot
+    float hz = 0;
+    int ap = 0;            // WSJT-X's a-priori type, 0 for none
+    int hardErrors = 0;
+    float dmin = 0;
+    int pass = 0;
+};
+
+class Ft8Decoder {
+public:
+    Ft8Decoder();
+    ~Ft8Decoder();
+    // audio: 180000 samples (15 s). slot: its number since some epoch (the parity tells even from odd).
+    std::vector<Ft8Decode> decode(const float* audio, long slot, const Ft8Options& opt, const Station& st);
+
+    struct Impl;
+private:
+    std::unique_ptr<Impl> d;
+};
+
+}  // namespace dec

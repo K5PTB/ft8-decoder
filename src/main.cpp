@@ -1,0 +1,213 @@
+// ft8dec: an FT8/FT4 decoder that speaks the receive side of WSJT-X 3.3's wsjt-codec protocol (doc/codec in WSJT-X):
+// an 8-byte header, then frames on stdin (type byte, 32-bit little-endian length, body; 1 = int16 audio, 2 = JSON
+// control), JSON lines on stdout. Implemented: configure (mode, trperiod, depth, nfa, nfb, rxfreq, tx_audio_offset_hz,
+// mycall, mygrid, his_call, his_grid, qso_progress_state, utc, ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads),
+// flush, halt; output lines ready, decode, decode_finished, error. Everything else is ignored.
+#include "ft8.h"
+
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <type_traits>
+#include <string>
+#include <vector>
+
+namespace {
+
+// A flat JSON object: strings, numbers and booleans are kept as text.
+std::map<std::string, std::string> parseFlat(const std::string& s, bool& ok)
+{
+    std::map<std::string, std::string> m;
+    size_t i = 0;
+    auto ws = [&] { while (i < s.size() && std::isspace((unsigned char)s[i])) ++i; };
+    auto str = [&](std::string& out) {
+        if (i >= s.size() || s[i] != '"') return false;
+        ++i;
+        while (i < s.size() && s[i] != '"') {
+            if (s[i] == '\\' && i + 1 < s.size()) {
+                ++i;
+                const char c = s[i];
+                if (c == 'u' && i + 4 < s.size()) { out += '?'; i += 4; }
+                else out += c == 'n' ? '\n' : c == 't' ? '\t' : c;
+            } else out += s[i];
+            ++i;
+        }
+        if (i >= s.size()) return false;
+        ++i;
+        return true;
+    };
+    ok = false;
+    ws();
+    if (i >= s.size() || s[i] != '{') return m;
+    ++i;
+    for (;;) {
+        ws();
+        if (i < s.size() && s[i] == '}') { ok = true; return m; }
+        std::string k, v;
+        if (!str(k)) return m;
+        ws();
+        if (i >= s.size() || s[i] != ':') return m;
+        ++i;
+        ws();
+        if (i < s.size() && s[i] == '"') {
+            if (!str(v)) return m;
+        } else {
+            int depth = 0;
+            while (i < s.size() && (depth > 0 || (s[i] != ',' && s[i] != '}'))) {
+                if (s[i] == '[' || s[i] == '{') ++depth;
+                if (s[i] == ']' || s[i] == '}') --depth;
+                v += s[i++];
+            }
+            while (!v.empty() && std::isspace((unsigned char)v.back())) v.pop_back();
+        }
+        m[k] = v;
+        ws();
+        if (i < s.size() && s[i] == ',') { ++i; continue; }
+    }
+}
+
+std::string jstr(const std::string& s)
+{
+    std::string o = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') o += '\\';
+        if ((unsigned char)c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; continue; }
+        o += c;
+    }
+    return o + "\"";
+}
+
+struct Session {
+    std::string mode = "FT8";
+    double trperiod = 15;
+    dec::Ft8Options opt;
+    dec::Station st;
+    std::string label = "000000";
+    std::vector<float> audio;
+    long slot = 0;
+    dec::Ft8Decoder ft8;
+
+    size_t periodSamples() const { return size_t(std::lround(trperiod * 12000)); }
+
+    void decodePeriod()
+    {
+        if (audio.empty()) return;
+        std::vector<float> a(audio);
+        const size_t need = mode == "FT8" ? 180000 : 90000;
+        a.resize(std::max(need, a.size()), 0.f);
+        int n = 0;
+        if (mode == "FT8") {
+            for (const auto& r : ft8.decode(a.data(), slot, opt, st)) {
+                ++n;
+                std::printf("{\"v\":1,\"t\":\"decode\",\"mode\":\"FT8\",\"time\":%s,\"snr\":%d,\"dt\":%.3f,\"freq\":%d,"
+                            "\"message\":%s,\"ap\":%d,\"hard\":%d,\"pass\":%d}\n",
+                            jstr(label).c_str(), r.snr, r.dt, int(std::lround(r.hz)), jstr(r.message).c_str(), r.ap,
+                            r.hardErrors, r.pass);
+            }
+        } else {
+            std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"mode %s is not decoded yet\"}\n", mode.c_str());
+        }
+        std::printf("{\"v\":1,\"t\":\"decode_finished\",\"mode\":%s,\"time\":%s,\"decodes\":%d}\n", jstr(mode).c_str(),
+                    jstr(label).c_str(), n);
+        std::fflush(stdout);
+        audio.clear();
+        ++slot;
+    }
+
+    void configure(const std::map<std::string, std::string>& m)
+    {
+        auto num = [&](const char* k, auto& v) {
+            auto it = m.find(k);
+            if (it != m.end() && !it->second.empty()) v = static_cast<std::remove_reference_t<decltype(v)>>(std::atof(it->second.c_str()));
+        };
+        auto txt = [&](const char* k, std::string& v) {
+            auto it = m.find(k);
+            if (it != m.end()) {
+                v = it->second;
+                for (char& c : v) c = char(std::toupper((unsigned char)c));
+                while (!v.empty() && v.back() == ' ') v.pop_back();
+            }
+        };
+        auto flag = [&](const char* k, bool& v) {
+            auto it = m.find(k);
+            if (it != m.end()) v = it->second == "true";
+        };
+        if (m.count("mode")) { mode = m.at("mode"); trperiod = mode == "FT4" ? 7.5 : 15; }
+        num("trperiod", trperiod);
+        num("depth", opt.depth);
+        opt.depth = std::max(1, std::min(3, opt.depth & 3 ? opt.depth & 3 : 3));
+        num("nfa", opt.lowHz);
+        num("nfb", opt.highHz);
+        if (m.count("rxfreq")) { num("rxfreq", st.rxHz); st.txHz = st.rxHz; }
+        num("tx_audio_offset_hz", st.txHz);
+        txt("mycall", st.myCall);
+        txt("mygrid", st.myGrid);
+        txt("his_call", st.hisCall);
+        txt("his_grid", st.hisGrid);
+        num("qso_progress_state", st.progress);
+        flag("ft8_ap_on", opt.ap);
+        flag("ap_cq_only", opt.apCqOnly);
+        num("ap_width_hz", opt.apWidthHz);
+        num("ft8_threads", opt.threads);
+        auto it = m.find("utc");
+        if (it != m.end()) {
+            std::string u;
+            for (char c : it->second)
+                if (std::isdigit((unsigned char)c)) u += c;
+            if (u.size() == 6) {
+                label = u;
+                const long secs = std::stol(u.substr(0, 2)) * 3600 + std::stol(u.substr(2, 2)) * 60 + std::stol(u.substr(4, 2));
+                slot = long(std::floor(secs / trperiod));
+            }
+        }
+    }
+};
+
+bool readAll(void* p, size_t n)
+{
+    return std::fread(p, 1, n, stdin) == n;
+}
+
+}  // namespace
+
+int main(int, char**)
+{
+    unsigned char hdr[8];
+    if (!readAll(hdr, 8) || std::memcmp(hdr, "WSJT", 4) != 0 || hdr[4] != 0 || hdr[5] != 1 || hdr[6] != 12 || hdr[7] != 0) {
+        std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"bad session header\"}\n");
+        return 1;
+    }
+    std::printf("{\"v\":1,\"t\":\"ready\",\"modes\":[\"FT8\"],\"encodes\":[],\"protocol\":1,\"decoder\":\"ft8dec\"}\n");
+    std::fflush(stdout);
+    Session s;
+    std::vector<char> body;
+    for (;;) {
+        unsigned char h[5];
+        if (!readAll(h, 5)) break;
+        const uint32_t len = uint32_t(h[1]) | uint32_t(h[2]) << 8 | uint32_t(h[3]) << 16 | uint32_t(h[4]) << 24;
+        body.resize(len);
+        if (len && !readAll(body.data(), len)) break;
+        if (h[0] == 1) {
+            if (len % 2) continue;
+            const size_t per = s.periodSamples();
+            for (size_t i = 0; i + 1 < len; i += 2) {
+                const int16_t v = int16_t(uint16_t((unsigned char)body[i]) | uint16_t((unsigned char)body[i + 1]) << 8);
+                s.audio.push_back(float(v));
+                if (s.audio.size() >= per) s.decodePeriod();
+            }
+        } else if (h[0] == 2) {
+            bool ok = false;
+            const auto m = parseFlat(std::string(body.begin(), body.end()), ok);
+            if (!ok) { std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"bad control frame\"}\n"); continue; }
+            const std::string t = m.count("t") ? m.at("t") : "";
+            if (t == "configure") s.configure(m);
+            else if (t == "flush") s.decodePeriod();
+            else if (t == "halt") break;
+        }
+    }
+    s.decodePeriod();
+    return 0;
+}
