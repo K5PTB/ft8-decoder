@@ -570,9 +570,11 @@ void likelihoods(const Front& F, Metrics& M)
     }
 }
 
-Metrics metrics(const Front& F, int imetric)
+// With G, the symbols of an earlier transmission of the same message: their powers are added to F's (noncoherently).
+Metrics metrics(const Front& F, int imetric, const Front* G = nullptr)
 {
     const auto& cs = F.cs;
+    if (G) imetric = 2;
     Metrics M;
     auto& ma = M.a; auto& mb = M.b; auto& mc = M.c; auto& md = M.d; auto& me = M.e;
     std::array<float, 512> s2;
@@ -588,6 +590,14 @@ Metrics metrics(const Front& F, int imetric)
                     else if (nsym == 2) v = std::abs(cs[ks][gray[i2]] + cs[ks + 1][gray[i3]]);
                     else v = std::abs(cs[ks][gray[i1]] + cs[ks + 1][gray[i2]] + cs[ks + 2][gray[i3]]);
                     s2[i] = imetric == 2 ? v * v : v;
+                    if (G) {
+                        const auto& g = G->cs;
+                        float u;
+                        if (nsym == 1) u = std::abs(g[ks][gray[i3]]);
+                        else if (nsym == 2) u = std::abs(g[ks][gray[i2]] + g[ks + 1][gray[i3]]);
+                        else u = std::abs(g[ks][gray[i1]] + g[ks + 1][gray[i2]] + g[ks + 2][gray[i3]]);
+                        s2[i] += u * u;
+                    }
                 }
                 const int i32 = (k - 1) * 3 + (ihalf - 1) * 87;   // zero based
                 for (int ib = 0; ib <= ibmax; ++ib) {
@@ -621,7 +631,7 @@ Metrics metrics(const Front& F, int imetric)
         normalize(*m);
         for (float& v : *m) v *= 2.83f;
     }
-    if (imetric == 1) likelihoods(F, M);
+    if (imetric == 1 && !G) likelihoods(F, M);
     return M;
 }
 
@@ -714,6 +724,58 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
 
 // ---- subtraction (subtractft8.f90) ----------------------------------------------------------------------------------
 
+// ---- repeats: an undecoded signal plus the same station's next transmission ------------------------------------------
+// Beyond WSJT-X 3.0.2 (its multithreaded decoder does this for CQs and replies to the operator): stations repeat a message
+// they get no answer to. Each signal that sync finds but nothing decodes is kept with its symbols; 30 s later its symbol
+// powers are added to those at the same place. Identical messages gain up to 3 dB; different ones fail the CRC.
+
+void unitNoise(Front& F)
+{
+    std::vector<float> o;
+    for (int k = 0; k < NN; ++k) {
+        std::array<float, 8> p;
+        for (int t = 0; t < 8; ++t) p[t] = std::norm(F.cs[k][t]);
+        std::sort(p.begin(), p.end());
+        for (int t = 0; t < 6; ++t) o.push_back(p[t]);
+    }
+    std::nth_element(o.begin(), o.begin() + o.size() / 2, o.end());
+    const float sc = o[o.size() / 2] > 0 ? 1.f / std::sqrt(o[o.size() / 2] / float(std::log(2.0))) : 1.f;
+    for (auto& r : F.cs)
+        for (auto& v : r) v *= sc;
+}
+
+Try combineDecode(const Big& big, const Front& prev, const Ctx& ctx)
+{
+    Try r;
+    Front F = frontEnd(big, prev.f1, prev.ibest / 200.0 - 0.5);
+    r.nsync = F.nsync;
+    if (F.nsync < 3) return r;
+    unitNoise(F);
+    const Metrics M = metrics(F, 2, &prev);
+    for (const auto* set : {&M.a, &M.b, &M.c, &M.d, &M.e}) {
+        Llr llr;
+        std::copy(set->begin(), set->end(), llr.begin());
+        DecodeOptions o;
+        o.maxOsd = 2;
+        const DecodeResult d = decode174(llr, nullptr, o);
+        if (!d.ok || d.hardErrors < 0 || d.hardErrors > 36) continue;
+        bool any = false;
+        for (int i = 0; i < 174; ++i) any |= d.cw[i];
+        if (!any || !acceptable(d.cw.data())) continue;
+        r.ok = true;
+        std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
+        r.tone = tonesOf(r.bits.data());
+        r.f1 = F.f1;
+        r.ibest = F.ibest;
+        r.hard = d.hardErrors;
+        r.dmin = d.dmin;
+        r.pass = 80;
+        fitSignal(F.cd0.data(), r.tone, F.ibest, F.f1, r.tstart, r.f0);
+        return r;
+    }
+    return r;
+}
+
 // One subtracted signal: what was taken out of the audio, so that it can be put back and fitted again.
 struct Model {
     int nstart = 0;
@@ -802,6 +864,8 @@ struct Ft8Decoder::Impl {
     AetherSDR::Ft8HashBook book;
     std::vector<A7Entry> a7[2];   // per sequence: the stations decoded in it, and in which slot
     long a7Slot[2] = {-100, -100};
+    std::vector<Front> left[2];   // per sequence: signals sync found and nothing decoded
+    long leftSlot[2] = {-100, -100};
 };
 
 Ft8Decoder::Ft8Decoder() : d(new Impl) {}
@@ -962,6 +1026,58 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         refine();
         const int n = pass(2, 4 + k) + a7();
         if (n == 0) break;
+    }
+    if (opt.combine) {
+        auto near = [&](double hz) {
+            return std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return std::fabs(x.hz - hz) < 3; });
+        };
+        if (d->leftSlot[seq] == slot - 2 && !d->left[seq].empty()) {
+            const Spectrum sp = spectrum(dd.data());
+            const Big big(dd.data());
+            const auto& L = d->left[seq];
+            std::vector<Try> tries(L.size());
+            parallel(int(L.size()), threads, [&](int i) {
+                if (!near(L[i].f1)) tries[i] = combineDecode(big, L[i], ctx);
+            });
+            for (const Try& t : tries) {
+                if (!t.ok) continue;
+                const double snr = take(t.tone, t.f0, t.tstart, sp);
+                bool ok = false;
+                const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
+                if (!ok || known(m)) continue;
+                if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
+                Ft8Decode r;
+                r.message = m;
+                r.snr = std::max(-25, nint(snr));
+                r.dt = float(t.tstart - 0.5);
+                r.hz = float(t.f0);
+                r.ap = 0;
+                r.hardErrors = t.hard;
+                r.dmin = t.dmin;
+                r.pass = 80;
+                out.push_back(r);
+                remember(m, r.dt, r.hz);
+            }
+        }
+        // keep this slot's undecoded signals for the next transmission
+        const Spectrum sp = spectrum(dd.data());
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
+        const Big big(dd.data());
+        std::vector<Front> fronts(cands.size());
+        std::vector<char> keep(cands.size(), 0);
+        parallel(int(cands.size()), threads, [&](int i) {
+            if (near(cands[i].hz)) return;
+            fronts[i] = frontEnd(big, cands[i].hz, cands[i].dt);
+            if (fronts[i].nsync < 5) return;
+            fronts[i].cd0.clear();
+            fronts[i].cd0.shrink_to_fit();
+            unitNoise(fronts[i]);
+            keep[i] = 1;
+        });
+        d->left[seq].clear();
+        for (size_t i = 0; i < cands.size(); ++i)
+            if (keep[i]) d->left[seq].push_back(std::move(fronts[i]));
+        d->leftSlot[seq] = slot;
     }
     d->a7[seq] = now;
     d->a7Slot[seq] = slot;
