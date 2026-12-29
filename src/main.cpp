@@ -152,6 +152,9 @@ struct Session {
         opt.depth = std::max(1, std::min(3, opt.depth & 3 ? opt.depth & 3 : 3));
         num("nfa", opt.lowHz);
         num("nfb", opt.highHz);
+        opt.lowHz = std::max(100, std::min(4800, opt.lowHz));
+        opt.highHz = std::max(opt.lowHz + 100, std::min(4900, opt.highHz));
+        opt.threads = std::max(0, std::min(64, opt.threads));
         if (m.count("rxfreq")) { num("rxfreq", st.rxHz); st.txHz = st.rxHz; }
         num("tx_audio_offset_hz", st.txHz);
         txt("mycall", st.myCall);

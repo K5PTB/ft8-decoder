@@ -74,7 +74,7 @@ Spectrum spectrum(const float* dd)
 
 std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin, int nfqso, int maxcand)
 {
-    const int ia = std::max(1, nint(nfa / kDf)), ib = nint(nfb / kDf);
+    const int ia = std::max(1, nint(nfa / kDf)), ib = std::min(nint(nfb / kDf), NH1 - 14);
     const int jstrt = int(0.5f / kTstep);
     const int iz = ib - ia + 1;
     if (iz < 1) return {};
