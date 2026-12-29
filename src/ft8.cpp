@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -646,10 +647,146 @@ void parallel(int n, int threads, F&& fn)
     for (auto& t : pool) t.join();
 }
 
+// ---- a7: the next message of a station heard in the same sequence 30 s ago (ft8_a7.f90) ------------------------------
+
+std::vector<std::string> words(const std::string& m)
+{
+    std::vector<std::string> w;
+    size_t i = 0;
+    while (i < m.size()) {
+        while (i < m.size() && m[i] == ' ') ++i;
+        size_t j = i;
+        while (j < m.size() && m[j] != ' ') ++j;
+        if (j > i) w.push_back(m.substr(i, j - i));
+        i = j;
+    }
+    return w;
+}
+
+bool isGrid4(const std::string& g)
+{
+    return g.size() == 4 && g[0] >= 'A' && g[0] <= 'R' && g[1] >= 'A' && g[1] <= 'R' && std::isdigit((unsigned char)g[2]) &&
+           std::isdigit((unsigned char)g[3]);
+}
+
+struct A7Entry {
+    float dt = 0, hz = 0;
+    std::string c1, c2, grid;   // c1 may be "CQ" or "CQ DX"
+    bool used = false;          // the same station was decoded near here this period
+};
+
+// ft8_a7_save's table entry for a decode, or false when it has none.
+bool a7Entry(const std::string& msg, float dt, float hz, A7Entry& e)
+{
+    if (msg.find('/') != std::string::npos || msg.find('<') != std::string::npos) return false;
+    const auto w = words(msg);
+    if (w.size() < 2 || w[0].compare(0, 3, "CQ_") == 0) return false;
+    e = A7Entry{};
+    e.dt = dt;
+    e.hz = hz;
+    if (w[0] == "CQ" && w[1].size() <= 2) {
+        if (w.size() < 3) return false;
+        e.c1 = "CQ " + w[1];
+        e.c2 = w[2];
+    } else {
+        e.c1 = w[0];
+        e.c2 = w[1];
+    }
+    if (isGrid4(w.back()) && w.back() != "RR73") e.grid = w.back();
+    return true;
+}
+
+struct Hyp {
+    std::string text;
+    Bits174 cw;
+};
+
+std::vector<Hyp> a7Hypotheses(const A7Entry& e, bool bothRr73)
+{
+    std::vector<Hyp> h;
+    const bool cq = e.c1.compare(0, 2, "CQ") == 0;
+    const std::string c1 = cq ? std::string("QU1RK") : e.c1;   // decoys, as in jt9: they compete, never win
+    auto add = [&](const std::string& t, bool ack) {
+        const auto r = AetherSDR::ft8Pack77(t);
+        if (!r.ok || r.undefined) return;
+        std::array<uint8_t, 77> b{};
+        for (int i = 0; i < 77; ++i) b[i] = uint8_t(r.bits[i]);
+        if (ack) {   // WSJT-X 3.3's RR73: igrid4 = 32403 instead of the grid RR73
+            if (r.i3 != 1) return;
+            for (int i = 0; i < 15; ++i) b[59 + i] = (32403 >> (14 - i)) & 1;
+        }
+        h.push_back({t, encode(b.data())});
+    };
+    const std::string base = c1 + " " + e.c2;
+    add(base, false);
+    add(base + " RRR", false);
+    add(base + " RR73", false);
+    if (bothRr73) add(base + " RR73", true);
+    add(base + " 73", false);
+    add(e.grid.empty() ? "CQ " + e.c2 : "CQ " + e.c2 + " " + e.grid, false);
+    if (!e.grid.empty()) add(base + " " + e.grid, false);
+    char rpt[8];
+    for (int s = -50; s <= 49; ++s) {
+        std::snprintf(rpt, sizeof rpt, "%+03d", s);
+        add(base + " " + rpt, false);
+        add(base + " R" + rpt, false);
+    }
+    return h;
+}
+
+struct A7Try {
+    bool ok = false;
+    std::string text;
+    std::array<int, NN> tone{};
+    double tstart = 0, f0 = 0;
+    int hard = 0;
+    float dmin = 0;
+};
+
+A7Try a7Decode(const Big& big, const A7Entry& e, const Ft8Options& opt)
+{
+    A7Try r;
+    const Front F = frontEnd(big, e.hz, e.dt);
+    const Metrics M = metrics(F, 1);
+    const auto hyps = a7Hypotheses(e, opt.bothRr73);
+    if (hyps.size() < 2) return r;
+    const std::array<float, 174>* sets[4] = {&M.a, &M.b, &M.c, &M.d};
+    float best = 1e30f, second = 1e30f;
+    const Hyp* bh = nullptr;
+    int bhard = 0;
+    for (const Hyp& h : hyps) {
+        float dm = 1e30f;
+        int hard = 0;
+        for (auto* m : sets) {
+            float dsum = 0;
+            int n = 0;
+            for (int i = 0; i < 174; ++i)
+                if (((*m)[i] >= 0) != (h.cw[i] == 1)) { dsum += std::fabs((*m)[i]); ++n; }
+            if (dsum < dm) { dm = dsum; hard = n; }
+        }
+        if (dm < best) { second = best; best = dm; bh = &h; bhard = hard; }
+        else if (dm < second) second = dm;
+    }
+    if (!bh || best > 100.f || second / std::max(best, 1e-6f) < 1.3f) return r;
+    if (bh->text.compare(0, 6, "QU1RK ") == 0) return r;
+    if (bh->text.compare(0, 3, "CQ ") == 0 && e.grid.empty()) return r;
+    r.ok = true;
+    r.text = bh->text;
+    std::array<uint8_t, 77> b{};
+    std::copy(bh->cw.begin(), bh->cw.begin() + 77, b.begin());
+    r.tone = tonesOf(b.data());
+    r.hard = bhard;
+    r.dmin = best;
+    fitSignal(F.cd0.data(), r.tone, F.ibest, F.f1, r.tstart, r.f0);
+    return r;
+}
+
 }  // namespace
 
 struct Ft8Decoder::Impl {
     AetherSDR::Ft8HashBook book;
+    std::vector<A7Entry> a7[2];   // per sequence: the stations decoded in it, and in which slot
+    long a7Slot[2] = {-100, -100};
 };
 
 Ft8Decoder::Ft8Decoder() : d(new Impl) {}
@@ -657,8 +794,17 @@ Ft8Decoder::~Ft8Decoder() = default;
 
 std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st)
 {
-    (void)slot;
     std::vector<float> dd(audio, audio + NMAX);
+    const int seq = int(((slot % 2) + 2) % 2);
+    std::vector<A7Entry> prev = d->a7Slot[seq] == slot - 2 ? d->a7[seq] : std::vector<A7Entry>{};
+    std::vector<A7Entry> now;
+    auto remember = [&](const std::string& m, float dt, float hz) {
+        A7Entry e;
+        if (!a7Entry(m, dt, hz, e)) return;
+        for (auto& p : prev)
+            if (std::fabs(p.hz - hz) <= 3.f && p.c2 == e.c2) p.used = true;
+        now.push_back(e);
+    };
     Ctx ctx{&opt, &st, apset(st)};
     const int threads = opt.threads > 0 ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
     std::vector<Ft8Decode> out;
@@ -693,8 +839,37 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             r.dmin = t.dmin;
             r.pass = ipass;
             out.push_back(r);
+            remember(m, r.dt, r.hz);
         }
     }
+    if (opt.ap && opt.a7 && !prev.empty()) {
+        const Spectrum sp = spectrum(dd.data());
+        const Big big(dd.data());
+        std::vector<A7Try> tries(prev.size());
+        parallel(int(prev.size()), threads, [&](int i) {
+            if (!prev[i].used) tries[i] = a7Decode(big, prev[i], opt);
+        });
+        for (const A7Try& t : tries) {
+            if (!t.ok) continue;
+            if (std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == t.text; })) continue;
+            const double p = subtract(dd.data(), t.tone, t.f0, nint(t.tstart * 12000));
+            const int bin = std::clamp(nint((t.f0 + 22) / kDf) - 1, 0, NH1 - 1);
+            const double snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
+            Ft8Decode r;
+            r.message = t.text;
+            r.snr = std::max(-25, nint(snr));
+            r.dt = float(t.tstart - 0.5);
+            r.hz = float(t.f0);
+            r.ap = 7;
+            r.hardErrors = t.hard;
+            r.dmin = t.dmin;
+            r.pass = 7;
+            out.push_back(r);
+            remember(r.message, r.dt, r.hz);
+        }
+    }
+    d->a7[seq] = now;
+    d->a7Slot[seq] = slot;
     if (const char* f = std::getenv("FT8DEC_RESIDUE")) {   // for study: the audio after all subtractions
         if (FILE* fp = std::fopen(f, "wb")) { std::fwrite(dd.data(), sizeof(float), dd.size(), fp); std::fclose(fp); }
     }
