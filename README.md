@@ -1,13 +1,53 @@
 # ft8dec
 
-An FT8/FT4 decoder in C++20. It speaks the receive side of WSJT-X 3.3's `wsjt-codec` protocol, so a program that drives
-`wsjt-codec` can drive this instead. Scored with `~/ft8-bench`.
+An FT8 and FT4 decoder in C++20. It speaks the receive side of WSJT-X 3.3's `wsjt-codec` protocol, so a program that
+drives `wsjt-codec` can drive this instead. Scored with `~/ft8-bench` (see its README).
 
     cmake -G Ninja -S . -B build && cmake --build build && ./build/unit_tests
-
-The first stage follows WSJT-X 3.0.2's single-threaded FT8 decoder step by step; the code is new. The message packer
-(`src/Ft8Pack77.*`, `src/Ft4Encode.*`) comes from AetherSDR's FT8 encoder, which was checked against WSJT-X's own
-ft8code and ft4code. FFTs: pocketfft (BSD licence, `third_party/`).
+    ./build/ft8dec -v
 
 Licence: GPL-3.0, as WSJT-X, whose algorithms and code tables it uses (Copyright (C) 2001-2026 by Joseph Taylor, K1JT,
-and other members of the WSJT Development Group).
+and other members of the WSJT Development Group). The message packer (`src/Ft8Pack77.*`, `src/Ft4Encode.*`) comes from
+AetherSDR's FT8 encoder, which was checked against WSJT-X's own ft8code and ft4code. FFTs: pocketfft (BSD,
+`third_party/`). Ideas for FT4 from WS 3.2.1 (wsjtx-improved, Uwe Risse DG2YCB, GPL-3.0).
+
+## How it works
+
+The base is WSJT-X 3.0.2's standard decoder, step by step: candidates from Costas sync on a spectrogram, down-conversion
+to 200 Hz (FT8) or 667 Hz (FT4), fine sync, bit metrics over 1, 2 and 3 (FT4: 4) symbols, belief propagation and ordered
+statistics, subtraction of each decode, three passes, a priori (AP) decoding, a7 and (FT8) a8. A pass decodes all its
+candidates in parallel against the same audio and then subtracts them in order, which is what jt9 does within a pass, so
+the result does not depend on the number of threads.
+
+Added, each measured on the bench (FT8 unless noted):
+
+| Addition | What it does | Measured |
+|---|---|---|
+| Fitted subtraction | each decode's start and frequency are fitted (200 Hz baseband, fractional delays) before it is subtracted; jt9 subtracts on its 5 ms and 0.5 Hz grid | a strong signal off the grid was left at -20 dB, now -40 to -44 dB; crowd 89.5 -> 93.4% |
+| Refit and extra passes | every signal is subtracted again once its neighbours are gone, then up to four more passes and a7 | real recordings 4158 -> 4583 decodes |
+| a7, a8 with both RR73 codings | WSJT-X 3.3 codes RR73 differently from 3.0/3.2; both are tried | see `~/ft8-bench/notes/RR73-in-3.3.md` |
+| Likelihood metrics | two more LLR sets from noncoherent likelihoods with the signal's own level near each symbol | +0.03 dB clean, +0.12 dB with fading |
+| Repeats | a signal sync finds but nothing decodes is added to the same station's next transmission | +1 to +7 decodes per ten real slots |
+| Carriers | steady carriers (a spike 20 dB over its +-4 Hz) are taken out first | +2 per ten 40 m slots |
+| 15 s symbols | FT8 symbols are read to 15 s (jt9: 14.06 s), so late stations keep their last sync block | |
+| Plausibility | weak decodes must be messages people send at that level: no rare types (contest, Fox, WSPR, telemetry) below -10 dB unless that activity is set, no "R grid", no call starting with 0 or 1 below -18 dB | false decodes 10 -> 2 on the synthetic sets |
+| FT4 | WS 3.2.1's two extra metrics and later start times, plus all of the above that applies | finds all jt9 3.0.2 and WS 3.2.1 find on the FT4 recordings |
+
+Tried and left off: a faster-following subtraction for strong signals (worse on real recordings), ordered statistics with
+triple flips (+0.02 dB). Near the threshold most missed signals had a well-synced candidate and still failed, so neither
+the candidate search nor a deeper code search is the limit in clean noise; the gains are on crowded, fading bands.
+
+## Protocol
+
+`ready` names the program: `"decoder":"ft8dec"`, `"version"`, `"modes":["FT8","FT4"]`. Configure keys read: mode,
+trperiod, depth, nfa, nfb, rxfreq, tx_audio_offset_hz, mycall, mygrid, his_call, his_grid, qso_progress_state, utc,
+ft8_ap_on, ap_cq_only, ap_width_hz, ft8_threads. Commands: flush, halt. Output: ready, decode (time, snr, dt, freq,
+message, ap, plus hard and pass), decode_finished, error. Each period decodes once, when its audio is complete; there is
+no live mode with early passes yet.
+
+Experiments: `FT8DEC_*` environment variables switch the additions (see `src/main.cpp`); `FT8DEC_TRACE=hz,dt` and
+`FT8DEC_TRUTH=message` show what happened to one signal; `FT8DEC_RESIDUE=file` writes the audio after all subtractions.
+
+## Speed
+
+Busy 40 m slot, Apple M2: about 2.5 s on one core (jt9 3.0.2: 6 s), 1.4 s with 8 threads while the machine was loaded.
