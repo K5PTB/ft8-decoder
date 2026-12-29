@@ -35,6 +35,9 @@ struct Ft8Options {
     int fastFilter = 2000;
     bool likelihoods = true; // two more LLR sets: noncoherent likelihoods with the signal's own level
     bool combine = true;   // an undecoded signal is added to the same station's next transmission
+    bool deep = false;     // a last pass: ordered statistics with triple flips for well-synced candidates
+    int deepSync = 9;
+    int deepMaxHard = 36;
     bool carriers = true;  // steady carriers are taken out before decoding
     bool weakCheck = true; // weak decodes must be plausible messages (see plausibleWeak)
     double weakBelow = -18;

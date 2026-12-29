@@ -776,6 +776,36 @@ Try combineDecode(const Big& big, const Front& prev, const Ctx& ctx)
     return r;
 }
 
+// Beyond WSJT-X: the last chance for a well-synced candidate, ordered statistics with triple flips.
+Try deepDecode(const Big& big, const Cand& c, const Ctx& ctx)
+{
+    Try r;
+    const Front F = frontEnd(big, c.hz, c.dt);
+    r.nsync = F.nsync;
+    if (F.nsync < ctx.opt->deepSync) return r;
+    const Metrics M = metrics(F, 1);
+    for (const auto* set : {&M.a, &M.f, &M.c}) {
+        Llr llr;
+        std::copy(set->begin(), set->end(), llr.begin());
+        const DecodeResult d = osd174(llr, nullptr, 3);
+        if (!d.ok || d.hardErrors < 0 || d.hardErrors > ctx.opt->deepMaxHard) continue;
+        bool any = false;
+        for (int i = 0; i < 174; ++i) any |= d.cw[i];
+        if (!any || !acceptable(d.cw.data())) continue;
+        r.ok = true;
+        std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
+        r.tone = tonesOf(r.bits.data());
+        r.f1 = F.f1;
+        r.ibest = F.ibest;
+        r.hard = d.hardErrors;
+        r.dmin = d.dmin;
+        r.pass = 90;
+        fitSignal(F.cd0.data(), r.tone, F.ibest, F.f1, r.tstart, r.f0);
+        return r;
+    }
+    return r;
+}
+
 // One subtracted signal: what was taken out of the audio, so that it can be put back and fitted again.
 struct Model {
     int nstart = 0;
@@ -914,6 +944,10 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         const Big big(dd.data());
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
+        if (std::getenv("FT8DEC_TRACEALL"))
+            for (size_t i = 0; i < cands.size(); ++i)
+                std::fprintf(stderr, "C %d %.2f %.3f %.3f %d %d\n", passNo, cands[i].hz, cands[i].dt, cands[i].sync, tries[i].nsync,
+                             tries[i].ok ? 1 : 0);
         if (const char* tr = std::getenv("FT8DEC_TRACE")) {   // "hz,dt": what happened near there
             const double th = std::atof(tr), td = std::atof(std::strchr(tr, ',') ? std::strchr(tr, ',') + 1 : "0");
             std::fprintf(stderr, "pass %d: %zu candidates\n", passNo, cands.size());
@@ -1026,6 +1060,31 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         refine();
         const int n = pass(2, 4 + k) + a7();
         if (n == 0) break;
+    }
+    if (opt.deep) {
+        const Spectrum sp = spectrum(dd.data());
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
+        const Big big(dd.data());
+        std::vector<Try> tries(cands.size());
+        parallel(int(cands.size()), threads, [&](int i) { tries[i] = deepDecode(big, cands[i], ctx); });
+        for (const Try& t : tries) {
+            if (!t.ok) continue;
+            const double snr = take(t.tone, t.f0, t.tstart, sp);
+            bool ok = false;
+            const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
+            if (!ok || known(m)) continue;
+            if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) continue;
+            Ft8Decode r;
+            r.message = m;
+            r.snr = std::max(-25, nint(snr));
+            r.dt = float(t.tstart - 0.5);
+            r.hz = float(t.f0);
+            r.hardErrors = t.hard;
+            r.dmin = t.dmin;
+            r.pass = 90;
+            out.push_back(r);
+            remember(m, r.dt, r.hz);
+        }
     }
     if (opt.combine) {
         auto near = [&](double hz) {

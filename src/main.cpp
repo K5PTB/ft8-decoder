@@ -214,6 +214,9 @@ int main(int argc, char** argv)
     if (const char* e = std::getenv("FT8DEC_A7")) s.opt.a7 = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_CARRIERS")) s.opt.carriers = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_COMBINE")) s.opt.combine = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_DEEP")) s.opt.deep = std::atoi(e) != 0;
+    envNum("FT8DEC_DEEP_SYNC", s.opt.deepSync);
+    envNum("FT8DEC_DEEP_HARD", s.opt.deepMaxHard);
     if (const char* e = std::getenv("FT8DEC_LIKELIHOODS")) s.opt.likelihoods = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_BOTH_RR73")) s.opt.bothRr73 = std::atoi(e) != 0;
     std::vector<char> body;

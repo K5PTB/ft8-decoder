@@ -193,6 +193,31 @@ DecodeResult osd174(const Llr& llr, const uint8_t* apmask, int depth)
             }
         }
     }
+    if (depth >= 3) {
+        // Beyond WSJT-X's depth: every triple of flips in the information set, screened on the 40 most reliable parity bits.
+        const int ntheta3 = 13;
+        for (int f = kK - 1; f >= 2; --f) {
+            if (apm.get(f)) continue;
+            const V3 e1 = (c0 ^ row[f] ^ hd) & parityMask;
+            for (int j = f - 1; j >= 1; --j) {
+                if (apm.get(j)) continue;
+                const V3 e2 = e1 ^ (row[j] & parityMask);
+                const float d2 = absrx[f] + absrx[j];
+                if (d2 >= dmin) continue;
+                for (int k = j - 1; k >= 0; --k) {
+                    if (apm.get(k)) continue;
+                    const V3 e3 = e2 ^ (row[k] & parityMask);
+                    if ((e3 & ntMask).count() + 3 > ntheta3) continue;
+                    const float dd = d2 + absrx[k] + weight(e3);
+                    if (dd < dmin) {
+                        dmin = dd;
+                        best = c0 ^ row[f] ^ row[j] ^ row[k];
+                        nhard = (best ^ hd).count();
+                    }
+                }
+            }
+        }
+    }
     for (int i = 0; i < kN; ++i) res.cw[idx[i]] = best.get(i);
     res.hardErrors = crcOk(res.cw.data()) ? nhard : -nhard;
     res.ok = res.hardErrors > 0;
