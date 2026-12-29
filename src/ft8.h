@@ -29,6 +29,10 @@ struct Ft8Options {
     // Beyond WSJT-X 3.0.2:
     bool bothRr73 = true;  // a priori decoding tries RR73 as WSJT-X 3.0 sends it and as 3.3 does
     bool a7 = true;        // WSJT-X's a7: the next message of a station decoded 30 s ago
+    bool refine = true;    // after the passes: each signal subtracted again without its neighbors, then more passes
+    int extraPasses = 2;
+    double fastAbove = 99; // SNR above which the refit follows the amplitude faster
+    int fastFilter = 2000;
 };
 
 struct Ft8Decode {

@@ -580,32 +580,46 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
 // ---- subtraction (subtractft8.f90) ----------------------------------------------------------------------------------
 
 struct SubFilter {
-    static constexpr int NFILT = 4000, NF = NMAX;
+    static constexpr int NF = NMAX;
+    int nfilt;
     std::vector<cf> w;
     std::vector<float> endc;
-    SubFilter() : w(NF, cf(0, 0)), endc(NFILT / 2 + 1)
+    explicit SubFilter(int n) : nfilt(n), w(NF, cf(0, 0)), endc(n / 2 + 1)
     {
-        std::vector<double> win(NFILT + 1);
+        std::vector<double> win(nfilt + 1);
         double sum = 0;
-        for (int j = -NFILT / 2; j <= NFILT / 2; ++j) {
-            win[j + NFILT / 2] = std::pow(std::cos(M_PI * j / NFILT), 2);
-            sum += win[j + NFILT / 2];
+        for (int j = -nfilt / 2; j <= nfilt / 2; ++j) {
+            win[j + nfilt / 2] = std::pow(std::cos(M_PI * j / nfilt), 2);
+            sum += win[j + nfilt / 2];
         }
-        for (int j = -NFILT / 2; j <= NFILT / 2; ++j) w[(j + NF) % NF] = cf(float(win[j + NFILT / 2] / sum), 0);
+        for (int j = -nfilt / 2; j <= nfilt / 2; ++j) w[(j + NF) % NF] = cf(float(win[j + nfilt / 2] / sum), 0);
         fftc(w.data(), NF, true);
         for (auto& v : w) v /= float(NF);
-        for (int i = 0; i <= NFILT / 2; ++i) {
+        for (int i = 0; i <= nfilt / 2; ++i) {
             double s = 0;
-            for (int m = i; m <= NFILT / 2; ++m) s += win[m + NFILT / 2];
+            for (int m = i; m <= nfilt / 2; ++m) s += win[m + nfilt / 2];
             endc[i] = float(1.0 / (1.0 - s / sum));
         }
     }
 };
 
-// Subtracts the signal of these tones starting at sample nstart; returns its power (input units).
-double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstart)
+const SubFilter& subFilter(int nfilt)
 {
-    static const SubFilter f;
+    static const SubFilter f4000(4000), f2000(2000), f1000(1000);
+    return nfilt <= 1000 ? f1000 : nfilt <= 2000 ? f2000 : f4000;
+}
+
+// One subtracted signal: what was taken out of the audio, so that it can be put back and fitted again.
+struct Model {
+    int nstart = 0;
+    std::vector<float> y;   // NFRAME samples from nstart
+};
+
+// Subtracts the signal of these tones starting at sample nstart: its slowly varying complex amplitude is the audio
+// times the conjugate reference, smoothed over nfilt samples (jt9: 4000). Returns its power (input units).
+double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstart, int nfilt = 4000, Model* model = nullptr)
+{
+    const SubFilter& f = subFilter(nfilt);
     const std::vector<cf> ref = gfsk(tone.data(), NN, NSPS, 2.0, f0, false);
     std::vector<cf> c(NMAX, cf(0, 0));
     for (int i = 0; i < NFRAME; ++i) {
@@ -615,20 +629,34 @@ double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstar
     fftc(c.data(), NMAX, true);
     for (int i = 0; i < NMAX; ++i) c[i] *= f.w[i];
     fftc(c.data(), NMAX, false);
-    for (int i = 0; i <= SubFilter::NFILT / 2; ++i) {
+    for (int i = 0; i <= f.nfilt / 2; ++i) {
         c[i] *= f.endc[i];
         c[NFRAME - 1 - i] *= f.endc[i];
+    }
+    if (model) {
+        model->nstart = nstart;
+        model->y.assign(NFRAME, 0.f);
     }
     double p = 0;
     int n = 0;
     for (int i = 0; i < NFRAME; ++i) {
         const int j = nstart + i;
         if (j < 0 || j >= NMAX) continue;
-        dd[j] -= 2.f * (c[i] * ref[i]).real();
+        const float y = 2.f * (c[i] * ref[i]).real();
+        dd[j] -= y;
+        if (model) model->y[i] = y;
         p += std::norm(c[i]);
         ++n;
     }
     return n ? 2 * p / n : 0;
+}
+
+void putBack(float* dd, const Model& m)
+{
+    for (int i = 0; i < int(m.y.size()); ++i) {
+        const int j = m.nstart + i;
+        if (j >= 0 && j < NMAX) dd[j] += m.y[i];
+    }
 }
 
 template <class F>
@@ -808,27 +836,41 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     Ctx ctx{&opt, &st, apset(st)};
     const int threads = opt.threads > 0 ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
     std::vector<Ft8Decode> out;
-    const int npass = opt.depth == 1 ? 2 : 3;
+    struct Sig {
+        std::array<int, NN> tone;
+        double f0;
+        int nstart;
+        double snr;
+        Model model;
+    };
+    std::vector<Sig> sigs;   // everything subtracted, duplicates included
     const float syncmin = opt.depth <= 2 ? 2.1f : 1.3f;
-    for (int ipass = 1; ipass <= npass; ++ipass) {
-        const int imetric = ipass == 1 ? 1 : 2;
-        if (ipass == 3 && out.empty()) continue;
+    auto take = [&](const std::array<int, NN>& tone, double f0, double tstart, const Spectrum& sp) {
+        Sig g{tone, f0, nint(tstart * 12000), 0, {}};
+        const double p = subtract(dd.data(), tone, f0, g.nstart, 4000, opt.refine ? &g.model : nullptr);
+        const int bin = std::clamp(nint((f0 + 22) / kDf) - 1, 0, NH1 - 1);
+        g.snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
+        sigs.push_back(std::move(g));
+        return sigs.back().snr;
+    };
+    auto known = [&](const std::string& m) {
+        return std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == m; });
+    };
+    // One pass: candidates on the audio as it now is, decoded in parallel, then subtracted in order (as jt9).
+    auto pass = [&](int imetric, int passNo) {
         const Spectrum sp = spectrum(dd.data());
         const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
         const Big big(dd.data());
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = ft8b(big, cands[i], imetric, ctx); });
-        for (size_t i = 0; i < cands.size(); ++i) {
-            const Try& t = tries[i];
+        int fresh = 0;
+        for (const Try& t : tries) {
             if (!t.ok) continue;
-            const double p = subtract(dd.data(), t.tone, t.f0, nint(t.tstart * 12000));
-            const int bin = std::clamp(nint((t.f1 + 22) / kDf) - 1, 0, NH1 - 1);
-            const double snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
+            const double snr = take(t.tone, t.f0, t.tstart, sp);
             if (t.nsync <= 10 && snr < -25) continue;
             bool ok = false;
             const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
-            if (!ok) continue;
-            if (std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == m; })) continue;
+            if (!ok || known(m)) continue;
             Ft8Decode r;
             r.message = m;
             r.snr = std::max(-25, nint(snr));
@@ -837,24 +879,27 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             r.ap = t.ap;
             r.hardErrors = t.hard;
             r.dmin = t.dmin;
-            r.pass = ipass;
+            r.pass = passNo;
             out.push_back(r);
             remember(m, r.dt, r.hz);
+            ++fresh;
         }
-    }
-    if (opt.ap && opt.a7 && !prev.empty()) {
+        return fresh;
+    };
+    auto a7 = [&]() {
+        if (!opt.ap || !opt.a7 || prev.empty()) return 0;
         const Spectrum sp = spectrum(dd.data());
         const Big big(dd.data());
         std::vector<A7Try> tries(prev.size());
         parallel(int(prev.size()), threads, [&](int i) {
             if (!prev[i].used) tries[i] = a7Decode(big, prev[i], opt);
         });
-        for (const A7Try& t : tries) {
-            if (!t.ok) continue;
-            if (std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == t.text; })) continue;
-            const double p = subtract(dd.data(), t.tone, t.f0, nint(t.tstart * 12000));
-            const int bin = std::clamp(nint((t.f0 + 22) / kDf) - 1, 0, NH1 - 1);
-            const double snr = 10 * std::log10(std::max(p, 1e-12) / (sp.noise[bin] * 2500.0 / 6000.0));
+        int fresh = 0;
+        for (size_t i = 0; i < tries.size(); ++i) {
+            const A7Try& t = tries[i];
+            if (!t.ok || known(t.text)) continue;
+            const double snr = take(t.tone, t.f0, t.tstart, sp);
+            prev[i].used = true;
             Ft8Decode r;
             r.message = t.text;
             r.snr = std::max(-25, nint(snr));
@@ -863,10 +908,35 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             r.ap = 7;
             r.hardErrors = t.hard;
             r.dmin = t.dmin;
-            r.pass = 7;
+            r.pass = 70;
             out.push_back(r);
             remember(r.message, r.dt, r.hz);
+            ++fresh;
         }
+        return fresh;
+    };
+    // Each signal again, strongest first, against what its neighbors left: its amplitude is now measured without them.
+    auto refine = [&]() {
+        std::vector<int> order(sigs.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return sigs[x].snr > sigs[y].snr; });
+        for (int i : order) {
+            Sig& g = sigs[i];
+            putBack(dd.data(), g.model);
+            subtract(dd.data(), g.tone, g.f0, g.nstart, g.snr > opt.fastAbove ? opt.fastFilter : 4000, &g.model);
+        }
+    };
+
+    const int npass = opt.depth == 1 ? 2 : 3;
+    for (int ipass = 1; ipass <= npass; ++ipass) {
+        if (ipass == 3 && out.empty()) continue;
+        pass(ipass == 1 ? 1 : 2, ipass);
+    }
+    a7();
+    for (int k = 0; opt.refine && k < opt.extraPasses; ++k) {
+        refine();
+        const int n = pass(2, 4 + k) + a7();
+        if (n == 0) break;
     }
     d->a7[seq] = now;
     d->a7Slot[seq] = slot;
