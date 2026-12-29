@@ -1,9 +1,11 @@
 // Unit tests: python3 -c '' not needed; build and run ./unit_tests. Exits non-zero on the first failure.
 #include "Ft4Encode.h"
 #include "Ft8Pack77.h"
+#include "common.h"
 #include "dsp.h"
 #include "ldpc.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -100,6 +102,20 @@ int main()
             CHECK(k && got == c.want);
         }
         std::printf("station hashes: ok\n");
+    }
+
+    // 4c. a7 for a CQ: the decoys fail to pack, and like genft8 they leave the all-zero codeword to compete with.
+    {
+        dec::A7Entry e;
+        CHECK(dec::a7Entry("CQ W6ING FM07", 0.1f, 2197.f, e));
+        const auto h = dec::a7Messages(e, true);
+        int zero = 0, cq = 0;
+        for (const auto& x : h) {
+            zero += std::all_of(x.bits.begin(), x.bits.end(), [](uint8_t b) { return b == 0; });
+            cq += x.text == "CQ W6ING FM07";
+        }
+        std::printf("a7 for a CQ: %zu hypotheses, %d all-zero, %d the CQ\n", h.size(), zero, cq);
+        CHECK(h.size() >= 2 && zero == 1 && cq == 1);
     }
 
     // 5. The waveform has unit amplitude in the middle and the right length.

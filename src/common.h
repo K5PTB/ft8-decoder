@@ -116,9 +116,17 @@ inline std::vector<A7Message> a7Messages(const A7Entry& e, bool bothRr73)
     std::vector<A7Message> h;
     const bool cq = e.c1.compare(0, 2, "CQ") == 0;
     const std::string c1 = cq ? std::string("QU1RK") : e.c1;   // decoys, as in jt9: they compete, never win
+    bool zero = false;
     auto add = [&](const std::string& t, bool ack) {
         const auto r = AetherSDR::ft8Pack77(t);
-        if (!r.ok || r.undefined) return;
+        if (r.undefined) return;
+        if (!r.ok) {
+            // genft8 leaves a message it cannot unpack (QU1RK fails callok) as all-zero bits, and ft8_a7d scores that
+            // codeword like any other: it is what a CQ has to beat. Once is enough; it is never accepted.
+            if (!ack && !zero) h.push_back({"QU1RK (bad message)", {}});
+            zero = true;
+            return;
+        }
         std::array<uint8_t, 77> b{};
         for (int i = 0; i < 77; ++i) b[i] = uint8_t(r.bits[i]);
         if (ack) {   // WSJT-X 3.3's RR73: igrid4 = 32403 instead of the grid RR73
