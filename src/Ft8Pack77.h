@@ -55,5 +55,8 @@ public:
 std::string ft8Unpack77(Ft8HashBook& book, const std::vector<int>& bits77, bool& ok);
 // Remembers a call, as if decoded (for <...> hashes of the operator's own call and the DX call).
 void ft8RememberCall(Ft8HashBook& book, const std::string& call);
+// The operator's call and the DX call (blank for none), as WSJT-X's mycall13 and dxcall13: in received messages My Call
+// stands in for any hash it matches and the DX call for 10-bit hashes; the DX call is also remembered, as ft8apset does.
+void ft8SetStation(Ft8HashBook& book, const std::string& myCall, const std::string& dxCall);
 
 } // namespace AetherSDR

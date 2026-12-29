@@ -77,6 +77,31 @@ int main()
     std::printf("hashed call: %s\n", m.c_str());
     CHECK(ok && m.find("PJ4/K1ABC") != std::string::npos);
 
+    // 4b. The operator's call and the DX call fill in hashes without having been heard (WSJT-X's mycall13, dxcall13).
+    {
+        struct Case { const char* sent; const char* my; const char* dx; const char* want; };
+        const Case cases[] = {
+            {"<K5PTB> W1AW/8OH RR73", "", "", "<...> W1AW/8OH RR73"},             // type 4, 12-bit hash: unknown
+            {"<K5PTB> W1AW/8OH RR73", "K5PTB", "", "<K5PTB> W1AW/8OH RR73"},      // My Call wins its hash
+            {"<K5PTB> W1AW/8OH RR73", "K5PTB", "W1AW/8OH", "<K5PTB> W1AW/8OH RR73"},
+            {"<K5PTB> W1AW/8OH RR73", "N0CALL", "", "<...> W1AW/8OH RR73"},       // someone else's call: not it
+            {"<K5PTB> W9XYZ -10", "K5PTB", "", "<K5PTB> W9XYZ -10"},              // type 1, 22-bit hash in call 1
+            {"K1ABC RR73; W9XYZ <KH1/KH7Z> -12", "", "KH1/KH7Z", "K1ABC RR73; W9XYZ <KH1/KH7Z> -12"},   // 10-bit DX
+        };
+        for (const Case& c : cases) {
+            AetherSDR::Ft8HashBook b;
+            AetherSDR::ft8SetStation(b, c.my, c.dx);
+            const auto q = AetherSDR::ft8Pack77(c.sent);
+            CHECK(q.ok);
+            bool k = false;
+            const std::string got = AetherSDR::ft8Unpack77(b, q.bits, k);
+            if (!k || got != c.want) std::printf("station hash: sent '%s', my '%s', dx '%s': got '%s', want '%s'\n",
+                                                 c.sent, c.my, c.dx, got.c_str(), c.want);
+            CHECK(k && got == c.want);
+        }
+        std::printf("station hashes: ok\n");
+    }
+
     // 5. The waveform has unit amplitude in the middle and the right length.
     const int tones[79] = {3, 1, 4, 0, 6, 5, 2};
     const auto w = dec::gfsk(tones, 79, 1920, 2.0, 1500, false);

@@ -1048,6 +1048,7 @@ std::vector<float> reportNoise(const float* residual)
 
 std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st)
 {
+    AetherSDR::ft8SetStation(d->book, st.myCall, st.hisCall);
     std::vector<float> dd(audio, audio + NMAX);
     const int seq = int(((slot % 2) + 2) % 2);
     std::vector<A7Entry> prev = d->a7Slot[seq] == slot - 2 ? d->a7[seq] : std::vector<A7Entry>{};

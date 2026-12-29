@@ -640,6 +640,7 @@ Ft4Decoder::~Ft4Decoder() = default;
 std::vector<Ft8Decode> Ft4Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st)
 {
     std::vector<float> dd(audio, audio + NMAX);
+    AetherSDR::ft8SetStation(d->book, st.myCall, st.hisCall);
     const int seq = int(((slot % 2) + 2) % 2);
     std::vector<A7Entry> prev = d->a7Slot[seq] == slot - 2 ? d->a7[seq] : std::vector<A7Entry>{};
     std::vector<A7Entry> now;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -222,6 +223,10 @@ struct HashTable {
     std::array<Str, 1024> calls10;
     std::array<Str, 4096> calls12;
     std::vector<std::pair<int, Str>> calls22;   // newest first, as ihash22/calls22 (MAXHASH 1000)
+    // The station, for received messages (nrx = 1): mycall13 and dxcall13 and their hashes. Blank when encoding.
+    bool rx = false;
+    Str mycall, dxcall;
+    int hashmy10 = -1, hashmy12 = -1, hashmy22 = -1, hashdx10 = -1;
 };
 
 // ihashcall_from_n8 (113-148): the top m bits of the low 64 bits of 47055833459*n8.
@@ -270,9 +275,9 @@ bool saveHashCall(HashTable& h, const Str& c13, int& n10, int& n12, int& n22)
     const Str c = rtrim(cw);
 
     n10 = ihashcall(cw, 10);
-    if (n10 >= 0 && n10 <= 1023) h.calls10[size_t(n10)] = c;          // cw.ne.mycall13: mycall13 is blank
+    if (n10 >= 0 && n10 <= 1023 && c != h.mycall) h.calls10[size_t(n10)] = c;   // cw.ne.mycall13
     n12 = ihashcall(cw, 12);
-    if (n12 >= 0 && n12 <= 4095) h.calls12[size_t(n12)] = c;
+    if (n12 >= 0 && n12 <= 4095 && c != h.mycall) h.calls12[size_t(n12)] = c;
     n22 = ihashcall(cw, 22);
     for (auto& e : h.calls22) {
         if (e.first == n22) {            // entry exists: keep the most recent callsign
@@ -1282,8 +1287,8 @@ Str unpack77(HashTable& h, const Str& c77, bool& ok)
 {
     ok = true;
     Str msg(37, ' ');
-    constexpr int nrx = 0;   // a to-be-transmitted message; mycall13 and dxcall13 are blank in ft8code
-    (void)nrx;
+    // nrx = 1 (h.rx) for a received message: the operator's call and the DX call stand in for hashes they match
+    const bool mySet = h.rx && lenTrim(h.mycall) > 2, dxSet = h.rx && lenTrim(h.dxcall) >= 3;
     for (char ch : c77) {
         if (ch != '0' && ch != '1') {
             ok = false;
@@ -1317,7 +1322,8 @@ Str unpack77(HashTable& h, const Str& c77, bool& ok)
         if (!s || n28a <= 2) ok = false;
         const Str call2 = unpack28(h, n28b, s);
         if (!s || n28b <= 2) ok = false;
-        const Str call3 = hash10(h, n10);
+        Str call3 = hash10(h, n10);
+        if (dxSet && h.hashdx10 == n10) call3 = "<" + rtrim(h.dxcall) + ">";   // 397
         setMsg(rtrim(call1) + " RR73; " + rtrim(call2) + " " + rtrim(call3) + " " + crpt);
     } else if (i3 == 0 && n3 == 2) {
         ok = false;
@@ -1454,6 +1460,10 @@ Str unpack77(HashTable& h, const Str& c77, bool& ok)
         i3 = int(r.get(3));
         bool s;
         Str call1 = unpack28(h, n28a, s);
+        if (mySet && h.hashmy22 == n28a - 2063592) {   // 538
+            call1 = pad("<" + rtrim(h.mycall) + ">", 13);
+            s = true;
+        }
         if (!s) ok = false;
         Str call2 = unpack28(h, n28b, s);
         if (!s) ok = false;
@@ -1540,6 +1550,9 @@ Str unpack77(HashTable& h, const Str& c77, bool& ok)
             call2 = pad(adjustl(c11) + "  ", 13);
             int a, b, cc;
             saveHashCall(h, call2, a, b, cc);
+            const Str my = pad("<" + rtrim(h.mycall) + ">", 13);
+            if (mySet && dxSet && rtrim(call2) == rtrim(h.dxcall) && n12 == h.hashmy12) call1 = my;   // 647
+            if (mySet && call1.find("<...>") != Str::npos && n12 == h.hashmy12) call1 = my;
         } else {
             call1 = pad(adjustl(c11), 13);
             call2 = call3;
@@ -1563,10 +1576,9 @@ Str unpack77(HashTable& h, const Str& c77, bool& ok)
             return msg;
         }
         Str call1 = hash12(h, n12);
-        // 683: unguarded in the Fortran; hashmy12 is a SAVEd variable that stays 0 and
-        // mycall13 is blank, so a 12-bit hash of 0 prints "<>"
-        constexpr int hashmy12 = 0;
-        if (n12 == hashmy12) call1 = "<>";
+        // 683: unguarded in the Fortran. With no call set, hashmy12 is a SAVEd variable that stays 0 and mycall13 is
+        // blank, so a 12-bit hash of 0 prints "<>"
+        if (mySet ? n12 == h.hashmy12 : n12 == 0) call1 = "<" + rtrim(mySet ? h.mycall : Str()) + ">";
         const Str call2 = hash22(h, n22);
         const int nrs = 52 + irpt;
         char buf[16];
@@ -1598,6 +1610,7 @@ std::string ft8Unpack77(Ft8HashBook& book, const std::vector<int>& bits77, bool&
     Str c77(77, '0');
     for (size_t i = 0; i < 77; ++i) c77[i] = bits77[i] ? '1' : '0';
     g_undefined = false;
+    book.d->h.rx = true;
     const Str m = unpack77(book.d->h, c77, ok);
     if (g_undefined) ok = false;
     return rtrim(m);
@@ -1607,6 +1620,31 @@ void ft8RememberCall(Ft8HashBook& book, const std::string& call)
 {
     int a = 0, b = 0, c = 0;
     saveHashCall(book.d->h, call, a, b, c);
+}
+
+void ft8SetStation(Ft8HashBook& book, const std::string& myCall, const std::string& dxCall)
+{
+    HashTable& h = book.d->h;
+    auto up = [](std::string x) {
+        for (char& ch : x) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+        while (!x.empty() && x.back() == ' ') x.pop_back();
+        return x;
+    };
+    const std::string my = up(myCall), dx = up(dxCall);
+    if (my != h.mycall) {   // 335-343: the hashes are kept from the last call long enough to count
+        h.mycall = my;
+        if (my.size() > 2) {
+            const Str cw = pad(my, 13);
+            h.hashmy10 = ihashcall(cw, 10);
+            h.hashmy12 = ihashcall(cw, 12);
+            h.hashmy22 = ihashcall(cw, 22);
+        }
+    }
+    if (dx != h.dxcall) {   // 345-353
+        h.dxcall = dx;
+        if (dx.size() > 2) h.hashdx10 = ihashcall(pad(dx, 13), 10);
+    }
+    if (dx.size() >= 3) ft8RememberCall(book, dx);   // ft8apset: save_hash_call(hiscall) each period
 }
 
 Ft8Pack77Result ft8Pack77(const std::string& message)
