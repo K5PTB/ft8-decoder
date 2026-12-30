@@ -137,14 +137,42 @@ double lpfSubtract(float* dd, int nmax, const std::vector<cf>& ref, int nstart, 
     double p = 0;
     int np = 0;
     float* mo = model ? model->data() : nullptr;
+    // where each sample lies between the block centres, and its two weights: these depend only on i and n, so they
+    // are made once per length (the same numbers as computing them here)
+    struct Interp {
+        std::vector<int> k0;
+        std::vector<float> w0, w1;
+    };
+    static std::mutex im;
+    static std::map<int, std::unique_ptr<Interp>> itab;
+    const Interp* ip;
+    {
+        std::lock_guard<std::mutex> g(im);
+        auto& e = itab[n];
+        if (!e) {
+            e.reset(new Interp);
+            e->k0.resize(n);
+            e->w0.resize(n);
+            e->w1.resize(n);
+            for (int i = 0; i < n; ++i) {
+                const double x = (i - (D - 1) / 2.0) / D;
+                int k0 = int(std::floor(x));
+                double t = x - k0;
+                if (k0 < 0) { k0 = 0; t = 0; }
+                if (k0 >= nb - 1) { k0 = nb - 1; t = 0; }
+                e->k0[i] = k0;
+                e->w0[i] = float(1 - t);
+                e->w1[i] = float(t);
+            }
+        }
+        ip = e.get();
+    }
+    const int* K0 = ip->k0.data();
+    const float *W0 = ip->w0.data(), *W1 = ip->w1.data();
     for (int i = std::max(0, -nstart); i < n && nstart + i < nmax; ++i) {
         const int j = nstart + i;
-        const double x = (i - (D - 1) / 2.0) / D;
-        int k0 = int(std::floor(x));
-        double t = x - k0;
-        if (k0 < 0) { k0 = 0; t = 0; }
-        if (k0 >= nb - 1) { k0 = nb - 1; t = 0; }
-        const cf a = k0 + 1 < nb ? f[k0] * float(1 - t) + f[k0 + 1] * float(t) : f[k0];
+        const int k0 = K0[i];
+        const cf a = k0 + 1 < nb ? f[k0] * W0[i] + f[k0 + 1] * W1[i] : f[k0];
         // the real part of a * ref[i], each product rounded on its own (as the complex multiply does: no fused op)
         const float ac = a.real() * ref[i].real();
         const float bd = a.imag() * ref[i].imag();
