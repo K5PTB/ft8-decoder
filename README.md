@@ -29,7 +29,8 @@ Added, each measured on the bench (FT8 unless noted):
 | Likelihood metrics | two more LLR sets from noncoherent likelihoods with the signal's own level near each symbol | +0.03 dB clean, +0.12 dB with fading |
 | Coherent last sync step | after jt9's search, each sync array's 7 symbols are added coherently over +-15 ms and +-1 Hz (1/8 Hz steps) | clean signals 50% point -21.12 -> -21.69 dB together with the next line |
 | Noise-weighted metrics | in the passes after the first, two more LLR sets with each symbol and tone weighted by its own noise, so what a neighbour leaves counts for less | signals added over a station 41.5 -> 49.7% found together with the line above; recordings +4% decodes |
-| Iterative demodulation (option, off: `FT8DEC_ITERATIVE=1`) | on what is left at the end, demodulation and decoding take turns: likely tones trace the carrier, and the tones are judged again by phase | being measured |
+| Iterative demodulation (off: `FT8DEC_ITERATIVE=0`) | on what is left at the end, demodulation and decoding take turns: likely tones trace the carrier, and the tones are judged again by phase | held back: clean 50% point -21.68 -> -22.29 dB, weak QSOs 68.2 -> 71.9% found; little on a crowded band; about 10% more CPU |
+| My call must be in the audio | a decode that assumed only my call (AP type 2) is kept only if the audio before the assumption supports it | held back: 99% of real calls kept, 37 of 40 false ones rejected |
 | Repeats | a signal sync finds but nothing decodes is added to the same station's next transmission | +1 to +7 decodes per ten real slots |
 | Carriers | steady carriers (a spike 20 dB over its +-4 Hz) are taken out first | +2 per ten 40 m slots |
 | 15 s symbols | FT8 symbols are read to 15 s (jt9: 14.06 s), so late stations keep their last sync block | |

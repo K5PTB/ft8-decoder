@@ -38,7 +38,7 @@ struct Ft8Options {
     bool likelihoods = true; // two more LLR sets: noncoherent likelihoods with the signal's own level
     int fineSync = 1;      // last sync step with each Costas array coherent: 0 off, 1 on, 2 on and without it if that fails
     int weighted = 1;      // two more LLR sets, weighted by symbol and tone noise: 0 off, 1 in the later passes, 2 in all
-    bool iterative = false; // a last pass: demodulation and decoding in turns (see iterativeDecode); slow
+    bool iterative = true; // a last pass: demodulation and decoding in turns (see iterativeDecode)
     bool combine = true;   // an undecoded signal is added to the same station's next transmission
     bool deep = false;     // a last pass: ordered statistics with triple flips for well-synced candidates
     int deepSync = 9;
@@ -46,6 +46,7 @@ struct Ft8Options {
     bool earlyPass = true; // first a pass on the first 11.8 s, as jt9 does at its early stage
     bool latePass = true;  // a pass without the first 3.5 s
     bool carriers = true;  // steady carriers are taken out before decoding
+    bool apCheck = true;   // a decode that assumes only my call must be supported by the audio (see myCallSupported)
     bool weakCheck = true; // weak decodes must be plausible messages (see plausibleWeak)
     double weakBelow = -18;
     bool contest = false;  // the operator takes part in a contest: its exchanges are expected

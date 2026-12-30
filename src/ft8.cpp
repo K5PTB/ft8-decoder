@@ -781,6 +781,39 @@ Metrics metrics(const Front& F, int imetric, const Front* G = nullptr)
     return M;
 }
 
+// Is a message that AP type 2 made (my call assumed, nothing else) in the audio? The assumed bits prove nothing, so this looks
+// at what was received: how well the LLRs before the assumption agree with those bits and with the rest, the tones that
+// are the strongest of their symbol, and the power on the message's tones. The weights separate 423 real messages to a
+// call from 72 false ones to absent calls (tuning sets and recordings of ~/ft8-bench, study/ap2); held back it keeps
+// 99% of 303 and rejects 37 of 40.
+bool myCallSupported(const Front& F, const std::array<float, 174>& llr, const uint8_t* apmask, const Bits174& cw,
+                     const std::array<int, NN>& tone, float dmin)
+{
+    double ca = 0, na = 0, cr = 0, nr = 0;
+    for (int i = 0; i < 174; ++i) {
+        const double v = llr[i], agree = cw[i] ? v : -v;
+        if (apmask[i]) { ca += agree; na += std::fabs(v); }
+        else { cr += agree; nr += std::fabs(v); }
+    }
+    double on = 0;
+    int n = 0, peak = 0;
+    for (int k = 0; k < NN; ++k) {
+        float mx = 0, sum = 0;
+        for (int t = 0; t < 8; ++t) {
+            const float p = std::norm(F.cs[k][t]);
+            mx = std::max(mx, p);
+            sum += p;
+        }
+        if (!(sum > 0)) continue;
+        const float p = std::norm(F.cs[k][tone[k]]);
+        on += p / sum;
+        peak += p >= mx;
+        ++n;
+    }
+    if (n == 0 || !(na > 0) || !(nr > 0)) return false;
+    return 2.33 * ca / na + 91.7 * cr / nr + 0.436 * peak + 0.372 * dmin - 31.1 * on / n >= 95.1;
+}
+
 Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool fine)
 {
     Try r;
@@ -858,6 +891,7 @@ Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool f
         for (int i = 0; i < 174; ++i) any |= d.cw[i];
         if (!any) continue;
         if (!acceptable(d.cw.data())) continue;
+        if (p.type == 2 && opt.apCheck && !myCallSupported(F, *p.llr, apmask.data(), d.cw, tonesOf(d.cw.data()), d.dmin)) continue;
         r.ok = true;
         std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
         r.tone = tonesOf(r.bits.data());

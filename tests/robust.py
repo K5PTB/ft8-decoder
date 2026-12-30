@@ -59,7 +59,7 @@ if os.path.exists(noise6):
     ok = not any("K5PTB" in m for m in early)
     print(f"{'ok  ' if ok else 'FAIL'} early stages: no decode naming K5PTB in pure noise ({early})")
     bad += not ok
-# The coherent last sync step and the noise-weighted metrics, on two bench files: each check must fail with its part off.
+# The coherent last sync step, the noise-weighted metrics and the iterative pass, on two bench files: each check must fail with its part off.
 def bench_file(path, **env):
     out = subprocess.run([P], input=H + cfg(mode="FT8", depth=3, mycall="K5PTB", mygrid="EM13", rxfreq=1500, ft8_ap_on=True) +
                          fr(1, wave.open(path).readframes(180000)), capture_output=True, timeout=120, env=dict(os.environ, **env)).stdout.decode().splitlines()
@@ -68,14 +68,32 @@ data = os.path.expanduser("~/ft8-bench/data/tune-full/")
 if os.path.exists(data + "clean-FT8.json"):
     f = next(f for f in json.load(open(data + "clean-FT8.json")) if f["key"] == "awgn_-21.5_0")
     sent = {s["msg"] for s in f["signals"]}
-    on, off = (len(sent & bench_file(f["wavs"][0], FT8DEC_FINESYNC=v)) for v in ("1", "0"))
+    on, off = (len(sent & bench_file(f["wavs"][0], FT8DEC_FINESYNC=v, FT8DEC_ITERATIVE="0")) for v in ("1", "0"))
     ok = on >= 12 and off < 12
     print(f"{'ok  ' if ok else 'FAIL'} finer sync: {on} of {len(sent)} signals at -21.5 dB (without it {off})")
     bad += not ok
+    it = len(sent & bench_file(f["wavs"][0]))
+    ok = it >= 20 and on < 20
+    print(f"{'ok  ' if ok else 'FAIL'} iterative demodulation: {it} of {len(sent)} signals at -21.5 dB (without it {on})")
+    bad += not ok
     f = data + "inject-FT8/261229_162430_-14_24.wav"
-    on, off = ("KG5FLJ N2EK JJ92" in bench_file(f, FT8DEC_WEIGHTED=v) for v in ("1", "0"))
+    on, off = ("KG5FLJ N2EK JJ92" in bench_file(f, FT8DEC_WEIGHTED=v, FT8DEC_ITERATIVE="0") for v in ("1", "0"))
     ok = on and not off
     print(f"{'ok  ' if ok else 'FAIL'} noise weighting: a -14 dB signal among stations found, and not without it")
+    bad += not ok
+# A false message to the operator, on the whip recording of 2026-12-30 (he was not transmitting): the check on AP type 2 drops
+# it. And real calls to him, without a DX call set, still come through.
+f = os.path.expanduser("~/ft8-bench/recordings/20m-whip-agcoff/261230_161230.wav")
+if os.path.exists(f):
+    on, off = (any("K5PTB" in m for m in bench_file(f, FT8DEC_APCHECK=v)) for v in ("1", "0"))
+    ok = off and not on
+    print(f"{'ok  ' if ok else 'FAIL'} the false K5PTB UB9XHR ER70 is dropped, and made without the check")
+    bad += not ok
+if os.path.exists(data + "qso-FT8.json"):
+    q = [f for f in json.load(open(data + "qso-FT8.json")) if f["signals"][0]["snr"] == -21][::4]
+    on, off = (sum(f["signals"][0]["msg"] in bench_file(f["wavs"][0], FT8DEC_APCHECK=v) for f in q) for v in ("1", "0"))
+    ok = len(q) >= 8 and off - on <= 1 and on >= 0.8 * len(q)
+    print(f"{'ok  ' if ok else 'FAIL'} calls to K5PTB at -21 dB: {on} of {len(q)} (without the check {off})")
     bad += not ok
 # Live audio, as AetherSDR streams it: a discontinuity and a label at each period's start, small frames, the stages at
 # 41, 47 and 50 half-symbols (FT4: 21). After each stage's audio the test waits for `busy` false, as real time would
