@@ -7,6 +7,13 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+# Complex multiplies as plain arithmetic, not the NaN-recovering library call (__mulsc3): the values are never NaN or
+# infinite, the results are the same bits, and the decoder is faster
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-fcx-limited-range HAVE_CX_LIMITED_RANGE)
+if(HAVE_CX_LIMITED_RANGE)
+  add_compile_options(-fcx-limited-range)
+endif()
 
 add_library(ft8core STATIC
   src/ldpc.cpp src/dsp.cpp src/ft8.cpp src/ft4.cpp src/Ft8Pack77.cpp src/Ft4Encode.cpp)

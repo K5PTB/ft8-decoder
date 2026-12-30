@@ -100,11 +100,19 @@ double lpfSubtract(float* dd, int nmax, const std::vector<cf>& ref, int nstart, 
     const int n = int(ref.size()), nb = (n + D - 1) / D;
     std::vector<cf> b(nb, cf(0, 0));
     std::vector<int> cnt(nb, 0);
-    for (int i = 0; i < n; ++i) {
-        const int j = nstart + i;
-        if (j < 0 || j >= nmax) continue;
-        b[i / D] += dd[j] * std::conj(ref[i]);
-        ++cnt[i / D];
+    // the samples of the reference that lie in the audio: i in [i0, i1)
+    const int i0 = std::max(0, -nstart), i1 = std::min(n, nmax - nstart);
+    for (int k = i0 / D; k < nb && k * D < i1; ++k) {
+        const int ia = std::max(i0, k * D), ib = std::min(i1, (k + 1) * D);
+        float re = 0, im = 0;   // the sum in sample order, as b[k] += dd * conj(ref) would make it
+        for (int i = ia; i < ib; ++i) {
+            const float x = dd[nstart + i];
+            const float pr = x * ref[i].real(), pi = x * -ref[i].imag();
+            re += pr;
+            im += pi;
+        }
+        b[k] = cf(re, im);
+        cnt[k] = ib - ia;
     }
     for (int k = 0; k < nb; ++k)
         if (cnt[k]) b[k] /= float(cnt[k]);
@@ -128,18 +136,21 @@ double lpfSubtract(float* dd, int nmax, const std::vector<cf>& ref, int nstart, 
     if (model) model->assign(n, 0.f);
     double p = 0;
     int np = 0;
-    for (int i = 0; i < n; ++i) {
+    float* mo = model ? model->data() : nullptr;
+    for (int i = std::max(0, -nstart); i < n && nstart + i < nmax; ++i) {
         const int j = nstart + i;
-        if (j < 0 || j >= nmax) continue;
         const double x = (i - (D - 1) / 2.0) / D;
         int k0 = int(std::floor(x));
         double t = x - k0;
         if (k0 < 0) { k0 = 0; t = 0; }
         if (k0 >= nb - 1) { k0 = nb - 1; t = 0; }
         const cf a = k0 + 1 < nb ? f[k0] * float(1 - t) + f[k0 + 1] * float(t) : f[k0];
-        const float y = 2.f * (a * ref[i]).real();
+        // the real part of a * ref[i], each product rounded on its own (as the complex multiply does: no fused op)
+        const float ac = a.real() * ref[i].real();
+        const float bd = a.imag() * ref[i].imag();
+        const float y = 2.f * (ac - bd);
         dd[j] -= y;
-        if (model) (*model)[i] = y;
+        if (mo) mo[i] = y;
         if (i >= powFrom && i < powTo) { p += std::norm(a); ++np; }
     }
     return np ? 2 * p / np : 0;

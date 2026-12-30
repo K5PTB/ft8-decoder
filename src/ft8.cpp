@@ -1,6 +1,7 @@
 // FT8 receive; see ft8.h. Derived from WSJT-X (GPL-3.0); WSJT-X and its modes are Copyright (C) 2001-2026 by Joseph
 // Taylor, K1JT, and other members of the WSJT Development Group.
 #include "ft8.h"
+#include <chrono>
 
 #include "Ft8Pack77.h"
 #include "common.h"
@@ -942,6 +943,13 @@ double subtract(float* dd, const std::array<int, NN>& tone, double f0, int nstar
     return lpfSubtract(dd, nmax, ref, nstart, nfilt, model ? &model->y : nullptr, 0, NFRAME);
 }
 
+// The same with the signal's reference already made (gfsk of its tones at f0)
+double subtract(float* dd, const std::vector<cf>& ref, int nstart, int nfilt, Model* model)
+{
+    if (model) model->nstart = nstart;
+    return lpfSubtract(dd, NMAX, ref, nstart, nfilt, model ? &model->y : nullptr, 0, NFRAME);
+}
+
 void putBack(float* dd, const Model& m)
 {
     for (int i = 0; i < int(m.y.size()); ++i) {
@@ -1241,33 +1249,60 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         }
         return fresh;
     };
+    // Each signal's reference waveform, made once for the refits: it depends only on the tones and f0, not on the
+    // audio, so they are made in parallel; the refits themselves must run one after another. (1.2 MB a signal.)
+    std::vector<std::vector<cf>> refs;
     // Each signal again, strongest first, against what its neighbors left: its amplitude is now measured without them.
     auto refine = [&]() {
+        const size_t have = refs.size();
+        refs.resize(sigs.size());
+        if (sigs.size() > have)
+            parallel(int(sigs.size() - have), threads, [&](int k) {
+                const Sig& g = sigs[have + k];
+                refs[have + k] = gfsk(g.tone.data(), NN, NSPS, 2.0, g.f0, false);
+            });
         std::vector<int> order(sigs.size());
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return sigs[x].snr > sigs[y].snr; });
         for (int i : order) {
             Sig& g = sigs[i];
             putBack(dd.data(), g.model);
-            subtract(dd.data(), g.tone, g.f0, g.nstart, g.snr > opt.fastAbove ? opt.fastFilter : 4000, &g.model);
+            subtract(dd.data(), refs[i], g.nstart, g.snr > opt.fastAbove ? opt.fastFilter : 4000, &g.model);
         }
     };
 
+    // FT8DEC_PHASES: each phase's time on stderr, for speed work
+    static const bool phases = std::getenv("FT8DEC_PHASES") != nullptr;
+    auto t0 = std::chrono::steady_clock::now();
+    auto ph = [&](const char* what) {
+        if (!phases) return;
+        const auto t = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "phase %ld %s %.0f ms, %zu decodes\n", slot, what, std::chrono::duration<double, std::milli>(t - t0).count(), out.size());
+        t0 = t;
+    };
+    ph("setup");
     if (opt.carriers) {
         const int nc = removeCarriers(dd.data(), opt.lowHz, opt.highHz);
         if (std::getenv("FT8DEC_DEBUG")) std::fprintf(stderr, "slot %ld: %d carriers removed\n", slot, nc);
     }
+    ph("carriers");
     if (!early && opt.earlyPass && opt.depth >= 2) pass(1, 41, 41 * 3456);
+    ph("pass 41");
     if (!early && opt.latePass && opt.depth >= 2) pass(1, 42, -42000);
+    ph("pass 42");
     const int npass = opt.depth == 1 ? 2 : 3;
     for (int ipass = 1; ipass <= npass && !cancelled(); ++ipass) {
         if (ipass == 3 && out.empty()) continue;
         pass(ipass == 1 ? 1 : 2, ipass);
+        ph(ipass == 1 ? "pass 1" : ipass == 2 ? "pass 2" : "pass 3");
     }
     if (!cancelled()) a7();
+    ph("a7");
     for (int k = 0; !early && opt.refine && k < opt.extraPasses; ++k) {
         refine();
+        ph("refine");
         const int n = pass(2, 4 + k) + a7();
+        ph("pass");
         if (n == 0) break;
     }
     if (!cancelled() && opt.ap && opt.a8 && st.hisCall.size() >= 3 && st.hisGrid.size() >= 4 &&
@@ -1288,6 +1323,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             remember(r.message, r.dt, r.hz);
         }
     }
+    ph("a8");
     if (!early && opt.deep) {
         const Spectrum sp = spectrum(dd.data(), len);
         const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
@@ -1315,6 +1351,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             remember(m, r.dt, r.hz);
         }
     }
+    ph("deep");
     if (!early && opt.combine) {
         auto near = [&](double hz) {
             return std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return std::fabs(x.hz - hz) < 3; });
@@ -1425,6 +1462,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
                 now.erase(std::remove_if(now.begin(), now.end(), [&](const A7Entry& e) { return e.hz == r.hz && e.dt == r.dt; }), now.end());
         out.erase(std::remove_if(out.begin(), out.end(), [](const Ft8Decode& r) { return r.message.empty(); }), out.end());
     }
+    ph("combine + report");
     if (early) return out;
     d->a7[seq] = now;
     d->a7Slot[seq] = slot;
