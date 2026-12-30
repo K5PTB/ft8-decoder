@@ -436,7 +436,7 @@ int main(int argc, char** argv)
     if (const char* e = std::getenv("FT8DEC_LIKELIHOODS")) s.opt.likelihoods = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_FINESYNC")) s.opt.fineSync = std::atoi(e);
     if (const char* e = std::getenv("FT8DEC_ITERATIVE")) s.opt.iterative = std::atoi(e) != 0;
-    if (const char* e = std::getenv("FT8DEC_APCHECK")) s.opt.apCheck = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_APCHECK")) s.opt.apCheck = std::atoi(e);
     if (const char* e = std::getenv("FT8DEC_WEIGHTED")) s.opt.weighted = std::atoi(e);
     if (const char* e = std::getenv("FT8DEC_BOTH_RR73")) s.opt.bothRr73 = std::atoi(e) != 0;
     std::vector<char> body;

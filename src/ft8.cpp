@@ -781,22 +781,28 @@ Metrics metrics(const Front& F, int imetric, const Front* G = nullptr)
     return M;
 }
 
-// Is a message that AP type 2 made (my call assumed, nothing else) in the audio? The assumed bits prove nothing, so this looks
-// at what was received: how well the LLRs before the assumption agree with those bits and with the rest, the tones that
-// are the strongest of their symbol, and the power on the message's tones. The weights separate 423 real messages to a
-// call from 72 false ones to absent calls (tuning sets and recordings of ~/ft8-bench, study/ap2); held back it keeps
-// 99% of 303 and rejects 37 of 40.
-bool myCallSupported(const Front& F, const std::array<float, 174>& llr, const uint8_t* apmask, const Bits174& cw,
-                     const std::array<int, NN>& tone, float dmin)
+// What the audio says about a message that AP made. The assumed bits prove nothing, so this looks at what was received: how
+// well the LLRs before the assumption agree with the bits of my call, of the DX call (or, type 2, of the rest) and with
+// the rest, -1 to 1; the message's symbols whose tone is the strongest, and the share of the power on its tones.
+struct Support {
+    double my = 0, my29 = 0, dx = 0, rest = 0, notMy = 0, on = 0;   // my: with the message type's bits; my29: without
+    int peak = 0;
+    bool ok = false;
+};
+
+Support supportOf(const Front& F, const std::array<float, 174>& llr, const Bits174& cw, const std::array<int, NN>& tone)
 {
-    double ca = 0, na = 0, cr = 0, nr = 0;
+    Support s;
+    double agree[3] = {}, all[3] = {};   // my call, the DX call, the rest
+    double three = 0, threeAll = 0;      // bits 74 to 76, the message type
     for (int i = 0; i < 174; ++i) {
-        const double v = llr[i], agree = cw[i] ? v : -v;
-        if (apmask[i]) { ca += agree; na += std::fabs(v); }
-        else { cr += agree; nr += std::fabs(v); }
+        const double v = llr[i], a = cw[i] ? v : -v;
+        const int g = i < 29 ? 0 : i < 58 ? 1 : 2;
+        agree[g] += a;
+        all[g] += std::fabs(v);
+        if (i >= 74 && i < 77) { three += a; threeAll += std::fabs(v); }
     }
-    double on = 0;
-    int n = 0, peak = 0;
+    int n = 0;
     for (int k = 0; k < NN; ++k) {
         float mx = 0, sum = 0;
         for (int t = 0; t < 8; ++t) {
@@ -806,12 +812,38 @@ bool myCallSupported(const Front& F, const std::array<float, 174>& llr, const ui
         }
         if (!(sum > 0)) continue;
         const float p = std::norm(F.cs[k][tone[k]]);
-        on += p / sum;
-        peak += p >= mx;
+        s.on += p / sum;
+        s.peak += p >= mx;
         ++n;
     }
-    if (n == 0 || !(na > 0) || !(nr > 0)) return false;
-    return 2.33 * ca / na + 91.7 * cr / nr + 0.436 * peak + 0.372 * dmin - 31.1 * on / n >= 95.1;
+    const double free = all[1] + all[2] - threeAll;   // type 2 assumes my call and the message type
+    if (n == 0 || !(all[0] > 0) || !(all[1] > 0) || !(all[2] > 0) || !(free > 0)) return s;
+    s.my = (agree[0] + three) / (all[0] + threeAll);
+    s.notMy = (agree[1] + agree[2] - three) / free;
+    s.my29 = agree[0] / all[0];
+    s.dx = agree[1] / all[1];
+    s.rest = agree[2] / all[2];
+    s.on /= n;
+    s.ok = true;
+    return s;
+}
+
+// Type 2 (my call assumed, nothing else): the weights separate 423 real messages to a call from 72 false ones to absent
+// calls (tuning sets and recordings of ~/ft8-bench, study/ap2); held back it keeps 99% of 303 and rejects 37 of 40.
+bool myCallSupported(const Support& s, float dmin)
+{
+    return s.ok && 2.33 * s.my + 91.7 * s.notMy + 0.436 * s.peak + 0.372 * dmin - 31.1 * s.on >= 95.1;
+}
+
+// Types 3 to 6 (my call and the DX call assumed, 4 to 6 the whole message): the same measures, weighed to separate 596 real
+// messages from 285 false ones to stations that are absent or working someone else (tuning sets and recordings, study/dx).
+// Held back it keeps 98% of 436 real ones of type 3 and rejects all 115 false ones; of types 4 to 6, 96% of 144 and 134 of
+// 141. What it drops may still come from another pass or from a8.
+bool dxCallSupported(const Support& s, int type)
+{
+    if (!s.ok) return false;
+    if (type == 3) return 0.370 * s.peak + 12.09 * s.rest + 3.35 * s.dx + 1.14 * s.my29 >= 22.15;
+    return 0.295 * s.peak + 12.24 * s.rest + 5.06 * s.dx + 1.79 * s.my29 >= 16.8;
 }
 
 Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool fine)
@@ -891,7 +923,10 @@ Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool f
         for (int i = 0; i < 174; ++i) any |= d.cw[i];
         if (!any) continue;
         if (!acceptable(d.cw.data())) continue;
-        if (p.type == 2 && opt.apCheck && !myCallSupported(F, *p.llr, apmask.data(), d.cw, tonesOf(d.cw.data()), d.dmin)) continue;
+        if (p.type == 2 ? opt.apCheck > 0 : p.type > 2 && opt.apCheck == 1) {
+            const Support s = supportOf(F, *p.llr, d.cw, tonesOf(d.cw.data()));
+            if (p.type == 2 ? !myCallSupported(s, d.dmin) : !dxCallSupported(s, p.type)) continue;
+        }
         r.ok = true;
         std::copy(d.cw.begin(), d.cw.begin() + 77, r.bits.begin());
         r.tone = tonesOf(r.bits.data());
@@ -1167,7 +1202,8 @@ Try iterativeDecode(const Big& big, const Cand& c, const Ctx& ctx)
 
 // ---- a8: every message the DX station may be sending the operator, against the waveform at the Rx frequency -----------
 // (ft8_a8d.f90.) Each hypothesis is correlated coherently with the whole transmission at 200 Hz, its frequency found by an
-// FFT of the product; the best one must sit within 5 Hz and look like it symbol by symbol. Both RR73 codings.
+// FFT of the product; the best one must sit within 5 Hz and look like it symbol by symbol. Both RR73 codings. Beyond WSJT-X:
+// no other message may come closer to the best than runnerUp (1: no limit).
 
 struct A8Try {
     bool ok = false;
@@ -1177,7 +1213,7 @@ struct A8Try {
     float plog = 0;
 };
 
-A8Try a8Decode(const Big& big, const Station& st, bool bothRr73, int threads)
+A8Try a8Decode(const Big& big, const Station& st, bool bothRr73, int threads, float runnerUp)
 {
     A8Try r;
     if (st.myCall.size() < 3 || st.hisCall.size() < 3 || st.hisGrid.size() < 4) return r;
@@ -1244,6 +1280,8 @@ A8Try a8Decode(const Big& big, const Station& st, bool bothRr73, int threads)
         if (best[m].spk > best[bm].spk) bm = int(m);
     const Best& b = best[bm];
     if (std::fabs(b.fpk) > 5.f) return r;
+    for (size_t m = 0; m < msgs.size(); ++m)
+        if (msgs[m].bits != msgs[bm].bits && best[m].spk > runnerUp * b.spk) return r;
     // symbol by symbol, retuned to the found frequency
     const auto tone = tonesOf(msgs[bm].bits.data());
     double plog = 0, ssync = 0, ssig = 0, sbig = 0;
@@ -1681,7 +1719,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         std::none_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message.find(st.hisCall) != std::string::npos; })) {
         const Spectrum sp = spectrum(dd.data(), len, threads);
         const Big big(dd.data());
-        const A8Try t = a8Decode(big, st, opt.bothRr73, threads);
+        const A8Try t = a8Decode(big, st, opt.bothRr73, threads, early && opt.apCheck == 1 ? 0.9f : 1.f);   // early: the final stage tries again
         if (t.ok && !known(t.text)) {
             const double snr = take(t.tone, t.f0, t.tstart, sp);
             Ft8Decode r;
