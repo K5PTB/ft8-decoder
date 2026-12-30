@@ -36,6 +36,9 @@ struct Ft8Options {
     double fastAbove = 99; // SNR above which the refit follows the amplitude faster
     int fastFilter = 2000;
     bool likelihoods = true; // two more LLR sets: noncoherent likelihoods with the signal's own level
+    int fineSync = 1;      // last sync step with each Costas array coherent: 0 off, 1 on, 2 on and without it if that fails
+    int weighted = 1;      // two more LLR sets, weighted by symbol and tone noise: 0 off, 1 in the later passes, 2 in all
+    bool iterative = false; // a last pass: demodulation and decoding in turns (see iterativeDecode); slow
     bool combine = true;   // an undecoded signal is added to the same station's next transmission
     bool deep = false;     // a last pass: ordered statistics with triple flips for well-synced candidates
     int deepSync = 9;

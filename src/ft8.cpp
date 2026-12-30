@@ -444,6 +444,43 @@ bool acceptable(const uint8_t* bits)
     return ok;
 }
 
+// The start and frequency offset (Hz) with the most power, each Costas array added coherently
+double coherentSync(const cf* cd0, int& ibest)
+{
+    constexpr int LAG = 3, FR = 8, SUB = 4;   // each symbol in 4 parts of 40 ms: 1 Hz turns 14 degrees in one
+    static const auto rot = [] {
+        std::array<std::array<cf, 7 * SUB>, 2 * FR + 1> r{};
+        for (int f = -FR; f <= FR; ++f)
+            for (int i = 0; i < 7 * SUB; ++i) {
+                const double ph = -2 * M_PI * (f * 0.125) * (i * (32 / SUB)) / 200.0;
+                r[f + FR][i] = cf(float(std::cos(ph)), float(std::sin(ph)));
+            }
+        return r;
+    }();
+    float best = -1;
+    int bl = 0, bf = 0;
+    for (int lag = -LAG; lag <= LAG; ++lag) {
+        std::array<std::array<cf, 7 * SUB>, 3> z{};
+        for (int a = 0; a < 3; ++a)
+            for (int i = 0; i < 7; ++i) {
+                const int i1 = ibest + lag + (i + a * 36) * 32;
+                if (i1 < 0 || i1 + 31 > NP2 - 1) continue;
+                for (int j = 0; j < 32; ++j) z[a][i * SUB + j / (32 / SUB)] += cd0[i1 + j] * std::conj(csync()[i][j]);
+            }
+        for (int f = 0; f <= 2 * FR; ++f) {
+            float p = 0;
+            for (const auto& q : z) {
+                cf t(0, 0);
+                for (int i = 0; i < 7 * SUB; ++i) t += q[i] * rot[f][i];
+                p += std::norm(t);
+            }
+            if (p > best) { best = p; bl = lag; bf = f - FR; }
+        }
+    }
+    ibest += bl;
+    return bf * 0.125;
+}
+
 struct Front {
     std::vector<cf> cd0;
     double f1 = 0;
@@ -452,7 +489,9 @@ struct Front {
 };
 
 // Down-converts at the candidate's frequency, finds its start and frequency on the sync arrays, cuts the symbols.
-Front frontEnd(const Big& big, double hz, double dt)
+// fine: beyond WSJT-X, a last search with each sync array's 7 symbols added coherently: +-15 ms, +-1 Hz in 1/8 Hz steps.
+// Symbol by symbol the frequency is only good to about 0.4 Hz on a weak signal, which costs the 3-symbol metrics most.
+Front frontEnd(const Big& big, double hz, double dt, bool fine)
 {
     Front F;
     F.cd0.resize(NFFT2);
@@ -483,6 +522,13 @@ Front frontEnd(const Big& big, double hz, double dt)
     float ss[9];
     for (int k = 0; k < 9; ++k) ss[k] = sync8d(cd0.data(), ibest + k - 4, nullptr);
     ibest += int(std::max_element(ss, ss + 9) - ss) - 4;
+    if (fine) {
+        const double d = coherentSync(cd0.data(), ibest);
+        if (d != 0) {   // a multiple of 1/16 Hz, as f1 is: fitSignal's grid
+            f1 += d;
+            downsample(big, f1, cd0.data());
+        }
+    }
     std::array<cf, 32> sym;
     int nsync = 0;
     for (int k = 0; k < NN; ++k) {
@@ -509,6 +555,8 @@ Front frontEnd(const Big& big, double hz, double dt)
 struct Metrics {
     std::array<float, 174> a{}, b{}, c{}, d{}, e{};   // LLRs: 1, 2 and 3 symbols at a time, 1 normalized, best of 1-3
     std::array<float, 174> f{}, g{};                  // likelihoods with the signal's own level: 1 and 3 symbols at a time
+    std::array<float, 174> h{}, i{};                  // the same, each symbol and tone weighted by its own noise
+    std::array<std::array<float, 8>, NN> w{};         // that noise (weightedLikelihoods); 0 for a symbol without audio
 };
 
 double logI0(double x)
@@ -566,6 +614,92 @@ void likelihoods(const Front& F, Metrics& M)
                         z += cs[std::min(ks + j, NN - 1)][gray[(i >> sh) & 7]];
                     }
                     L[i] = logI0(2 * amp * std::abs(z) / s2);
+                }
+                for (int ib = 0; ib < nb; ++ib) {
+                    const int pos = 3 * k + ihalf * 87 + ib;
+                    if (pos >= 174 || (ihalf == 0 && pos >= 87)) continue;
+                    const int bit = nb - 1 - ib;
+                    double l1 = -1e300, l0 = -1e300;
+                    for (int i = 0; i < nt; ++i) {
+                        if ((i >> bit) & 1) l1 = lse(l1, L[i]);
+                        else l0 = lse(l0, L[i]);
+                    }
+                    out[pos] = float(std::clamp(l1 - l0, -25.0, 25.0));
+                }
+            }
+    }
+}
+
+// Beyond WSJT-X: likelihoods for a signal among others. What is left of its neighbors is noise that differs from symbol to
+// symbol and from tone to tone: W = (level of the symbol's weak tones, median of 3 symbols) x (the tone's level over the
+// slot). Each hypothesis scores log I0(2 A |sum r / W|) - A^2 sum 1 / W, so a tone under a neighbor counts for less.
+void weightedLikelihoods(const Front& F, Metrics& M)
+{
+    std::array<std::array<double, 8>, NN> W;
+    std::array<double, NN> lo, V;
+    std::array<bool, NN> audio;   // a symbol outside the audio says nothing
+    std::vector<double> w;
+    auto median = [](std::vector<double>& v) {
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    for (int k = 0; k < NN; ++k) {
+        std::array<double, 8> p;
+        for (int t = 0; t < 8; ++t) p[t] = std::norm(F.cs[k][t]);
+        std::sort(p.begin(), p.end());
+        audio[k] = p[7] > 0;
+        lo[k] = (p[0] + p[1] + p[2] + p[3] + p[4] + p[5]) / 6 / 0.62;
+        if (audio[k]) w.push_back(lo[k]);
+    }
+    if (w.size() < 40) return;
+    const double level = median(w);
+    if (!(level > 0)) return;
+    for (int k = 0; k < NN; ++k) {
+        w.clear();
+        for (int j = std::max(0, k - 1); j <= std::min(NN - 1, k + 1); ++j)
+            if (audio[j]) w.push_back(lo[j]);
+        V[k] = w.empty() ? level : std::max(median(w), 0.02 * level);
+    }
+    std::array<double, 8> U;
+    for (int t = 0; t < 8; ++t) {
+        w.clear();
+        for (int k = 0; k < NN; ++k)
+            if (audio[k]) w.push_back(std::norm(F.cs[k][t]) / V[k]);
+        U[t] = std::clamp(median(w) / std::log(2.0), 0.5, 30.0);
+    }
+    for (int k = 0; k < NN; ++k)
+        for (int t = 0; t < 8; ++t) {
+            W[k][t] = V[k] * U[t];
+            M.w[k][t] = audio[k] ? float(W[k][t]) : 0.f;
+        }
+    std::vector<double> all, top;
+    for (int k = 0; k < NN; ++k) {
+        if (!audio[k]) continue;
+        double mx = 0;
+        std::vector<double> row(W[k].begin(), W[k].end());
+        for (int t = 0; t < 8; ++t) mx = std::max(mx, std::norm(F.cs[k][t]) / W[k][t]);
+        top.push_back(mx * median(row));
+        all.insert(all.end(), W[k].begin(), W[k].end());
+    }
+    const double mw = median(all), a2 = std::max(median(top) - mw, 0.3 * mw), a = std::sqrt(a2);
+    auto lse = [](double x, double y) { return x > y ? x + std::log1p(std::exp(y - x)) : y + std::log1p(std::exp(x - y)); };
+    for (int nsym : {1, 3}) {
+        auto& out = nsym == 1 ? M.h : M.i;
+        const int nt = 1 << (3 * nsym), nb = 3 * nsym;
+        std::vector<double> L(nt);
+        for (int ihalf = 0; ihalf < 2; ++ihalf)
+            for (int k = 0; k < 29; k += nsym) {
+                const int ks = ihalf == 0 ? k + 7 : k + 43;
+                for (int i = 0; i < nt; ++i) {
+                    std::complex<double> z(0, 0);
+                    double den = 0;
+                    for (int j = 0; j < nsym; ++j) {
+                        const int s = std::min(ks + j, NN - 1), t = gray[(i >> (3 * (nsym - 1 - j))) & 7];
+                        if (!audio[s]) continue;
+                        z += std::complex<double>(F.cs[s][t]) / W[s][t];
+                        den += 1 / W[s][t];
+                    }
+                    L[i] = logI0(2 * a * std::abs(z)) - a2 * den;
                 }
                 for (int ib = 0; ib < nb; ++ib) {
                     const int pos = 3 * k + ihalf * 87 + ib;
@@ -647,18 +781,20 @@ Metrics metrics(const Front& F, int imetric, const Front* G = nullptr)
     return M;
 }
 
-Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
+Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool fine)
 {
     Try r;
     const Ft8Options& opt = *ctx.opt;
-    const Front F = frontEnd(big, cand.hz, cand.dt);
+    const Front F = frontEnd(big, cand.hz, cand.dt, fine);
     const double f1 = F.f1;
     const int ibest = F.ibest, nsync = F.nsync;
     r.nsync = nsync;
     int syncmin = imetric == 2 ? 7 : 6;
     if (opt.depth <= 2) syncmin = 8;
     if (nsync <= syncmin) return r;
-    const Metrics M = metrics(F, imetric);
+    Metrics M = metrics(F, imetric);
+    const bool weighted = opt.weighted == 2 || (opt.weighted == 1 && imetric == 2);
+    if (weighted) weightedLikelihoods(F, M);
     const auto &ma = M.a, &mb = M.b, &mc = M.c, &md = M.d, &me = M.e;
     const Station& st = *ctx.st;
     const int prog = std::clamp(st.progress, 0, 5);
@@ -673,6 +809,10 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
     if (opt.likelihoods && imetric == 1) {
         passes.push_back({&M.f, 0, false});
         passes.push_back({&M.g, 0, false});
+    }
+    if (weighted) {
+        passes.push_back({&M.h, 0, false});
+        passes.push_back({&M.i, 0, false});
     }
     for (int ip = 6; ip <= npasses; ++ip) {
         const int type = opt.apCqOnly ? 1 : kApTypes[prog][(ip - 4) / 2 - 1];
@@ -734,6 +874,16 @@ Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
     return r;
 }
 
+Try ft8b(const Big& big, const Cand& cand, int imetric, const Ctx& ctx)
+{
+    Try r = ft8bAt(big, cand, imetric, ctx, ctx.opt->fineSync >= 1);
+    if (!r.ok && ctx.opt->fineSync == 2) {
+        Try o = ft8bAt(big, cand, imetric, ctx, false);
+        if (o.ok || o.nsync > r.nsync) return o;
+    }
+    return r;
+}
+
 // ---- subtraction (subtractft8.f90) ----------------------------------------------------------------------------------
 
 // ---- repeats: an undecoded signal plus the same station's next transmission ------------------------------------------
@@ -759,7 +909,7 @@ void unitNoise(Front& F)
 Try combineDecode(const Big& big, const Front& prev, const Ctx& ctx)
 {
     Try r;
-    Front F = frontEnd(big, prev.f1, prev.ibest / 200.0 - 0.5);
+    Front F = frontEnd(big, prev.f1, prev.ibest / 200.0 - 0.5, ctx.opt->fineSync >= 1);
     r.nsync = F.nsync;
     if (F.nsync < 3) return r;
     unitNoise(F);
@@ -792,7 +942,7 @@ Try combineDecode(const Big& big, const Front& prev, const Ctx& ctx)
 Try deepDecode(const Big& big, const Cand& c, const Ctx& ctx)
 {
     Try r;
-    const Front F = frontEnd(big, c.hz, c.dt);
+    const Front F = frontEnd(big, c.hz, c.dt, ctx.opt->fineSync >= 1);
     r.nsync = F.nsync;
     if (F.nsync < ctx.opt->deepSync) return r;
     const Metrics M = metrics(F, 1);
@@ -814,6 +964,169 @@ Try deepDecode(const Big& big, const Cand& c, const Ctx& ctx)
         r.pass = 90;
         fitSignal(F.cd0.data(), r.tone, F.ibest, F.f1, r.tstart, r.f0);
         return r;
+    }
+    return r;
+}
+
+// Beyond WSJT-X: demodulation and decoding in turns, for a signal nothing else decodes. Belief propagation says how likely
+// each tone of each symbol is; those tones, weighted by that, trace the signal's carrier (amplitude and phase, smoothed
+// over `win` symbols, each symbol's own part left out); against that carrier the tones are judged again, now by phase too.
+// A carrier that holds still for a second or more is worth 1 dB and more in simulation, one that flutters nothing.
+Try iterativeDecode(const Big& big, const Cand& c, const Ctx& ctx)
+{
+    Try r;
+    const Front F = frontEnd(big, c.hz, c.dt, true);
+    r.nsync = F.nsync;
+    if (F.nsync <= 6) return r;
+    Metrics M;
+    weightedLikelihoods(F, M);
+    static const auto T = [] {
+        std::array<float, NN> t{};
+        for (int k = 0; k < NN; ++k) t[k] = (k - 39) * 0.16f;
+        return t;
+    }();
+    static const std::array<int, 58> data = [] {
+        std::array<int, 58> d{};
+        for (int k = 0; k < 58; ++k) d[k] = k < 29 ? k + 7 : k + 14;
+        return d;
+    }();
+    std::array<std::array<cf, 8>, NN> x{};   // in units of the noise
+    std::array<bool, NN> audio{};
+    for (int k = 0; k < NN; ++k)
+        if (M.w[k][0] > 0) {
+            audio[k] = true;
+            for (int t = 0; t < 8; ++t) x[k][t] = F.cs[k][t] / std::sqrt(M.w[k][t]);
+        }
+    Llr first;
+    std::copy(M.i.begin(), M.i.end(), first.begin());
+    auto lse = [](float a, float b) { return a > b ? a + std::log1p(std::exp(b - a)) : b + std::log1p(std::exp(a - b)); };
+    auto done = [&](const Bits174& cw, int hard, float dmin, int how) {
+        if (hard > 36 || std::none_of(cw.begin(), cw.end(), [](uint8_t b) { return b != 0; }) || !acceptable(cw.data())) return false;
+        r.ok = true;
+        std::copy(cw.begin(), cw.begin() + 77, r.bits.begin());
+        r.tone = tonesOf(r.bits.data());
+        r.f1 = F.f1;
+        r.ibest = F.ibest;
+        r.hard = hard;
+        r.dmin = dmin;
+        r.pass = 100 + how;
+        fitSignal(F.cd0.data(), r.tone, F.ibest, F.f1, r.tstart, r.f0);
+        return true;
+    };
+    // disagreements with the first LLRs, as the other decodes count them
+    auto errors = [&](const Bits174& cw, float& dmin) {
+        int n = 0;
+        dmin = 0;
+        for (int i = 0; i < 174; ++i)
+            if ((first[i] >= 0) != (cw[i] == 1)) { ++n; dmin += std::fabs(first[i]); }
+        return n;
+    };
+    for (const int win : {8, 20}) {
+        const float sigma = win * 0.16f / 2;
+        std::array<float, NN> G{};
+        for (int d = 1; d < NN; ++d) G[d] = std::exp(-0.5f * (d * 0.16f / sigma) * (d * 0.16f / sigma));
+        Llr llr = first, z;
+        Bits174 cw{};
+        bpSoft(llr, 8, z, cw);
+        for (int it = 0; it < 4; ++it) {
+            Llr ext;
+            for (int i = 0; i < 174; ++i) ext[i] = z[i] - llr[i];
+            std::array<cf, NN> soft{};
+            std::array<float, NN> w{};
+            for (int a = 0; a < 3; ++a)
+                for (int k = 0; k < 7; ++k)
+                    if (audio[k + 36 * a]) { soft[k + 36 * a] = x[k + 36 * a][icos7[k]]; w[k + 36 * a] = 1; }
+            for (int k = 0; k < 58; ++k) {
+                const int s = data[k];
+                if (!audio[s]) continue;
+                std::array<float, 3> p1;
+                for (int b = 0; b < 3; ++b) p1[b] = 1 / (1 + std::exp(-std::clamp(z[3 * k + b], -20.f, 20.f)));
+                cf m(0, 0);
+                float q2 = 0;
+                for (int v = 0; v < 8; ++v) {
+                    float q = 1;
+                    for (int b = 0; b < 3; ++b) q *= (v >> (2 - b)) & 1 ? p1[b] : 1 - p1[b];
+                    m += q * x[s][gray[v]];
+                    q2 += q * q;
+                }
+                w[s] = q2;
+                soft[s] = m * q2;
+            }
+            // what is left of the frequency offset, on the traced carrier in 2 or 4 parts
+            const int parts = win < 15 ? 4 : 2;
+            float bestF = 0, bestP = -1;
+            for (int g = -24; g <= 24; ++g) {
+                const float f = g * 0.025f;
+                float p = 0;
+                for (int q = 0; q < parts; ++q) {
+                    cf s(0, 0);
+                    for (int k = q * NN / parts; k < (q + 1) * NN / parts; ++k)
+                        s += soft[k] * std::polar(1.f, float(-2 * M_PI) * f * T[k]);
+                    p += std::norm(s);
+                }
+                if (p > bestP) { bestP = p; bestF = f; }
+            }
+            std::array<cf, NN> rot, h;
+            std::array<float, NN> nv;
+            for (int k = 0; k < NN; ++k) {
+                rot[k] = std::polar(1.f, float(-2 * M_PI) * bestF * T[k]);
+                soft[k] *= rot[k];
+            }
+            float err = 0, sw = 0, mnv = 0;
+            for (int k = 0; k < NN; ++k) {
+                cf s(0, 0);
+                float d = 0, d2 = 0;
+                for (int j = 0; j < NN; ++j) {
+                    const float g = G[std::abs(j - k)];
+                    s += g * soft[j];
+                    d += g * w[j];
+                    d2 += g * g * w[j];
+                }
+                d = std::max(d, 1e-6f);
+                h[k] = s / d;
+                nv[k] = d2 / (d * d);
+                mnv += nv[k] / NN;
+                if (w[k] > 0) err += w[k] * std::norm(soft[k] / w[k] - h[k]);
+                sw += w[k];
+            }
+            const float more = 0.8f * std::max(sw > 0 ? err / sw - 1 - mnv : 0.f, 0.f);   // the carrier's own wander
+            for (int k = 0; k < 58; ++k) {
+                const int s = data[k];
+                if (!audio[s]) { for (int b = 0; b < 3; ++b) llr[3 * k + b] = 0; continue; }
+                const float s2 = 1 + nv[s] + more;
+                std::array<float, 8> L;
+                for (int v = 0; v < 8; ++v) {
+                    const cf y = x[s][gray[v]] * rot[s];
+                    L[v] = std::norm(y) - std::norm(y - h[s]) / s2;
+                    for (int b = 0; b < 3; ++b) L[v] += ((v >> (2 - b)) & 1 ? 0.5f : -0.5f) * ext[3 * k + b];
+                }
+                for (int b = 0; b < 3; ++b) {
+                    float l1 = -1e30f, l0 = -1e30f;
+                    for (int v = 0; v < 8; ++v) {
+                        if ((v >> (2 - b)) & 1) l1 = lse(l1, L[v]);
+                        else l0 = lse(l0, L[v]);
+                    }
+                    llr[3 * k + b] = std::clamp(l1 - l0 - ext[3 * k + b], -25.f, 25.f);
+                }
+            }
+            if (it < 3) {
+                if (bpSoft(llr, 8, z, cw)) {
+                    float dm;
+                    const int hard = errors(cw, dm);
+                    if (done(cw, hard, dm, it)) return r;
+                    break;
+                }
+                continue;
+            }
+            DecodeOptions o;
+            o.maxOsd = 2;
+            const DecodeResult d = decode174(llr, nullptr, o);
+            if (d.ok) {
+                float dm;
+                const int hard = errors(d.cw, dm);
+                if (done(d.cw, hard, dm, 10 + d.how)) return r;
+            }
+        }
     }
     return r;
 }
@@ -991,7 +1304,7 @@ struct A7Try {
 A7Try a7Decode(const Big& big, const A7Entry& e, const Ft8Options& opt)
 {
     A7Try r;
-    const Front F = frontEnd(big, e.hz, e.dt);
+    const Front F = frontEnd(big, e.hz, e.dt, opt.fineSync >= 1);
     const Metrics M = metrics(F, 1);
     const auto hyps = a7Hypotheses(e, opt.bothRr73);
     if (hyps.size() < 2) return r;
@@ -1130,6 +1443,30 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     auto known = [&](const std::string& m) {
         return std::any_of(out.begin(), out.end(), [&](const Ft8Decode& x) { return x.message == m; });
     };
+    // A decode: subtracted, and reported unless it is known or not plausible
+    auto accept = [&](const Try& t, const Spectrum& sp, int passNo, std::vector<cf>&& ref = {}) {
+        if (t.ap >= 1 && opt.weakCheck && !opt.contest && rGridBits(t.bits.data())) return 0;   // before it is subtracted
+        const double snr = take(t.tone, t.f0, t.tstart, sp, std::move(ref));
+        if (t.nsync <= 10 && snr < -25) return 0;
+        bool ok = false;
+        const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
+        if (!ok || known(m)) return 0;
+        if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) return 0;
+        sigs.back().bits = t.bits;
+        sigs.back().checkable = true;
+        Ft8Decode r;
+        r.message = m;
+        r.snr = std::max(-25, nint(snr));
+        r.dt = float(t.tstart - 0.5);
+        r.hz = float(t.f0);
+        r.ap = t.ap;
+        r.hardErrors = t.hard;
+        r.dmin = t.dmin;
+        r.pass = passNo;
+        out.push_back(r);
+        remember(m, r.dt, r.hz);
+        return 1;
+    };
     // One pass: candidates on the audio as it now is, decoded in parallel, then subtracted in order (as jt9).
     // gate > 0: decode on the slot's first `gate` samples only (jt9 decodes at 11.8 s too, before late interference)
     auto pass = [&](int imetric, int passNo, int gate = 0) {
@@ -1165,7 +1502,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
                         std::array<uint8_t, 77> b{};
                         for (int k = 0; k < 77; ++k) b[k] = uint8_t(pk.bits[k]);
                         const auto tone = tonesOf(b.data());
-                        const Front F = frontEnd(big, cands[i].hz, cands[i].dt);
+                        const Front F = frontEnd(big, cands[i].hz, cands[i].dt, opt.fineSync >= 1);
                         std::string row;
                         for (int k = 0; k < NN; ++k) {
                             int best = 0;
@@ -1185,29 +1522,6 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
                     }
                 }
         }
-        auto accept = [&](const Try& t, std::vector<cf>&& ref = {}) {
-            if (t.ap >= 1 && opt.weakCheck && !opt.contest && rGridBits(t.bits.data())) return 0;   // before it is subtracted
-            const double snr = take(t.tone, t.f0, t.tstart, sp, std::move(ref));
-            if (t.nsync <= 10 && snr < -25) return 0;
-            bool ok = false;
-            const std::string m = AetherSDR::ft8Unpack77(d->book, std::vector<int>(t.bits.begin(), t.bits.end()), ok);
-            if (!ok || known(m)) return 0;
-            if (opt.weakCheck && snr < -10 && !plausibleWeak(m, t.bits.data(), opt.contest, opt.hound, snr)) return 0;
-            sigs.back().bits = t.bits;
-            sigs.back().checkable = true;
-            Ft8Decode r;
-            r.message = m;
-            r.snr = std::max(-25, nint(snr));
-            r.dt = float(t.tstart - 0.5);
-            r.hz = float(t.f0);
-            r.ap = t.ap;
-            r.hardErrors = t.hard;
-            r.dmin = t.dmin;
-            r.pass = passNo;
-            out.push_back(r);
-            remember(m, r.dt, r.hz);
-            return 1;
-        };
         // AP for the operator (types 2-6) waits until this pass's decodes are subtracted: next to a strong station a
         // real signal can come out as a reply to you (20 m, 16:20:45: K2CD K7LNY R-11 read as K5PTB BM4FKM R RQ99).
         // The pass tries those candidates again on its audio without its other decodes, with the same metric.
@@ -1227,7 +1541,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             if (!(t.ap >= 1 && opt.weakCheck && !opt.contest && rGridBits(t.bits.data())))
                 nref[k] = gfsk(t.tone.data(), NN, NSPS, 2.0, t.f0, false);
         });
-        for (size_t k = 0; k < now.size(); ++k) fresh += accept(tries[now[k]], std::move(nref[k]));
+        for (size_t k = 0; k < now.size(); ++k) fresh += accept(tries[now[k]], sp, passNo, std::move(nref[k]));
         if (!later.empty()) {
             if (gate > 0) {
                 gated = dd;
@@ -1240,7 +1554,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             std::vector<Try> redo(later.size());
             parallel(int(later.size()), threads, [&](int k) { redo[k] = ft8b(again, cands[later[k]], imetric, ctx); });
             for (const Try& t : redo)
-                if (t.ok) fresh += accept(t);
+                if (t.ok) fresh += accept(t, sp, passNo);
         }
         return fresh;
     };
@@ -1348,6 +1662,23 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         }
     }
     ph("a8");
+    // Last, on what is left: demodulation and decoding in turns, then a normal pass if that took anything out
+    for (int k = 0; !early && opt.iterative && opt.depth >= 3 && k < 3; ++k) {
+        const Spectrum sp = spectrum(dd.data(), len, threads);
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
+        const Big big(dd.data());
+        std::vector<Try> tries(cands.size());
+        parallel(int(cands.size()), threads, [&](int i) { tries[i] = iterativeDecode(big, cands[i], ctx); });
+        int fresh = 0;
+        for (const Try& t : tries)
+            if (t.ok) fresh += accept(t, sp, 100);
+        ph("iterative");
+        if (!fresh) break;
+        if (opt.refine) refine();
+        pass(2, 101);
+        a7();
+        ph("pass after it");
+    }
     if (!early && opt.deep) {
         const Spectrum sp = spectrum(dd.data(), len, threads);
         const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
@@ -1418,7 +1749,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         std::vector<char> keep(cands.size(), 0);
         parallel(int(cands.size()), threads, [&](int i) {
             if (near(cands[i].hz)) return;
-            fronts[i] = frontEnd(big, cands[i].hz, cands[i].dt);
+            fronts[i] = frontEnd(big, cands[i].hz, cands[i].dt, opt.fineSync >= 1);
             if (fronts[i].nsync < 5) return;
             fronts[i].cd0.clear();
             fronts[i].cd0.shrink_to_fit();

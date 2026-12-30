@@ -27,6 +27,9 @@ Added, each measured on the bench (FT8 unless noted):
 | Refit and extra passes | every signal is subtracted again once its neighbours are gone, then up to four more passes and a7 | real recordings 4158 -> 4583 decodes |
 | a7, a8 with both RR73 codings | WSJT-X 3.3 codes RR73 differently from 3.0/3.2; both are tried | see `~/ft8-bench/notes/RR73-in-3.3.md` |
 | Likelihood metrics | two more LLR sets from noncoherent likelihoods with the signal's own level near each symbol | +0.03 dB clean, +0.12 dB with fading |
+| Coherent last sync step | after jt9's search, each sync array's 7 symbols are added coherently over +-15 ms and +-1 Hz (1/8 Hz steps) | clean signals 50% point -21.12 -> -21.69 dB together with the next line |
+| Noise-weighted metrics | in the passes after the first, two more LLR sets with each symbol and tone weighted by its own noise, so what a neighbour leaves counts for less | signals added over a station 41.5 -> 49.7% found together with the line above; recordings +4% decodes |
+| Iterative demodulation (option, off: `FT8DEC_ITERATIVE=1`) | on what is left at the end, demodulation and decoding take turns: likely tones trace the carrier, and the tones are judged again by phase | being measured |
 | Repeats | a signal sync finds but nothing decodes is added to the same station's next transmission | +1 to +7 decodes per ten real slots |
 | Carriers | steady carriers (a spike 20 dB over its +-4 Hz) are taken out first | +2 per ten 40 m slots |
 | 15 s symbols | FT8 symbols are read to 15 s (jt9: 14.06 s), so late stations keep their last sync block | |

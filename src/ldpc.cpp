@@ -226,6 +226,39 @@ DecodeResult osd174(const Llr& llr, const uint8_t* apmask, int depth)
     return res;
 }
 
+bool bpSoft(const Llr& llr, int iterations, Llr& out, Bits174& cw)
+{
+    const Tables& t = T();
+    float tov[kN][3] = {}, th[kM][7] = {};
+    for (int iter = 0;; ++iter) {
+        for (int i = 0; i < kN; ++i) {
+            out[i] = llr[i] + tov[i][0] + tov[i][1] + tov[i][2];
+            cw[i] = out[i] > 0;
+        }
+        bool good = true;
+        for (int j = 0; j < kM && good; ++j) {
+            int s = 0;
+            for (int r = 0; r < t.nrw[j]; ++r) s += cw[t.nm[j][r]];
+            good = !(s & 1);
+        }
+        if (good) return crcOk(cw.data());
+        if (iter == iterations) return false;
+        for (int j = 0; j < kM; ++j)
+            for (int r = 0; r < t.nrw[j]; ++r) {
+                const int b = t.nm[j][r];
+                th[j][r] = std::tanh(-(out[b] - tov[b][t.checkSlot[j][r]]) / 2);
+            }
+        for (int b = 0; b < kN; ++b)
+            for (int q = 0; q < 3; ++q) {
+                const int j = t.mn[b][q], me = t.posInCheck[b][q];
+                float p = 1;
+                for (int r = 0; r < t.nrw[j]; ++r)
+                    if (r != me) p *= th[j][r];
+                tov[b][q] = 2 * platanh(-p);
+            }
+    }
+}
+
 DecodeResult decode174(const Llr& llr, const uint8_t* apmask, const DecodeOptions& opt)
 {
     const Tables& t = T();

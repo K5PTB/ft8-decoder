@@ -59,6 +59,24 @@ if os.path.exists(noise6):
     ok = not any("K5PTB" in m for m in early)
     print(f"{'ok  ' if ok else 'FAIL'} early stages: no decode naming K5PTB in pure noise ({early})")
     bad += not ok
+# The coherent last sync step and the noise-weighted metrics, on two bench files: each check must fail with its part off.
+def bench_file(path, **env):
+    out = subprocess.run([P], input=H + cfg(mode="FT8", depth=3, mycall="K5PTB", mygrid="EM13", rxfreq=1500, ft8_ap_on=True) +
+                         fr(1, wave.open(path).readframes(180000)), capture_output=True, timeout=120, env=dict(os.environ, **env)).stdout.decode().splitlines()
+    return {l["message"] for l in map(json.loads, out) if l["t"] == "decode"}
+data = os.path.expanduser("~/ft8-bench/data/tune-full/")
+if os.path.exists(data + "clean-FT8.json"):
+    f = next(f for f in json.load(open(data + "clean-FT8.json")) if f["key"] == "awgn_-21.5_0")
+    sent = {s["msg"] for s in f["signals"]}
+    on, off = (len(sent & bench_file(f["wavs"][0], FT8DEC_FINESYNC=v)) for v in ("1", "0"))
+    ok = on >= 12 and off < 12
+    print(f"{'ok  ' if ok else 'FAIL'} finer sync: {on} of {len(sent)} signals at -21.5 dB (without it {off})")
+    bad += not ok
+    f = data + "inject-FT8/261229_162430_-14_24.wav"
+    on, off = ("KG5FLJ N2EK JJ92" in bench_file(f, FT8DEC_WEIGHTED=v) for v in ("1", "0"))
+    ok = on and not off
+    print(f"{'ok  ' if ok else 'FAIL'} noise weighting: a -14 dB signal among stations found, and not without it")
+    bad += not ok
 # Live audio, as AetherSDR streams it: a discontinuity and a label at each period's start, small frames, the stages at
 # 41, 47 and 50 half-symbols (FT4: 21). After each stage's audio the test waits for `busy` false, as real time would
 # give the decoder time; so no stage is skipped and the result does not depend on the machine's speed.

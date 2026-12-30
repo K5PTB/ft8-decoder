@@ -37,6 +37,10 @@ struct DecodeOptions {
 // WSJT-X's hybrid decoder. apmask: 1 where the bit is known a priori (BP leaves it, OSD does not flip it).
 DecodeResult decode174(const Llr& llr, const uint8_t* apmask, const DecodeOptions& opt);
 
+// Belief propagation alone, for a demodulator that takes its result back: the bits' LLRs after `iterations` (channel plus
+// what the checks say). True, with cw, when it reaches a codeword whose CRC is right.
+bool bpSoft(const Llr& llr, int iterations, Llr& out, Bits174& cw);
+
 // Ordered statistics alone: the most likely codeword near the hard decisions of llr. hardErrors negative if its CRC fails.
 DecodeResult osd174(const Llr& llr, const uint8_t* apmask, int depth);
 
