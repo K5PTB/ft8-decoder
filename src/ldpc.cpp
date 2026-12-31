@@ -4,6 +4,7 @@
 
 #include "code174_tables.h"
 
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -19,7 +20,7 @@ struct V3 {   // 174 bits
     V3 operator^(const V3& o) const { return {{w[0] ^ o.w[0], w[1] ^ o.w[1], w[2] ^ o.w[2]}}; }
     V3 operator&(const V3& o) const { return {{w[0] & o.w[0], w[1] & o.w[1], w[2] & o.w[2]}}; }
     V3& operator^=(const V3& o) { w[0] ^= o.w[0]; w[1] ^= o.w[1]; w[2] ^= o.w[2]; return *this; }
-    int count() const { return __builtin_popcountll(w[0]) + __builtin_popcountll(w[1]) + __builtin_popcountll(w[2]); }
+    int count() const { return std::popcount(w[0]) + std::popcount(w[1]) + std::popcount(w[2]); }
 };
 
 struct V2 {   // 91 bits
@@ -29,7 +30,7 @@ struct V2 {   // 91 bits
     void clear(int i) { w[i >> 6] &= ~(uint64_t(1) << (i & 63)); }
     V2& operator^=(const V2& o) { w[0] ^= o.w[0]; w[1] ^= o.w[1]; return *this; }
     V2 operator&(const V2& o) const { return {{w[0] & o.w[0], w[1] & o.w[1]}}; }
-    bool odd() const { return (__builtin_popcountll(w[0]) + __builtin_popcountll(w[1])) & 1; }
+    bool odd() const { return (std::popcount(w[0]) + std::popcount(w[1])) & 1; }
 };
 
 struct Tables {
@@ -161,7 +162,7 @@ DecodeResult osd174(const Llr& llr, const uint8_t* apmask, int depth)
     auto weight = [&](const V3& v) {
         float s = 0;
         for (int k = 0; k < 3; ++k)
-            for (uint64_t w = v.w[k]; w; w &= w - 1) s += absrx[k * 64 + __builtin_ctzll(w)];
+            for (uint64_t w = v.w[k]; w; w &= w - 1) s += absrx[k * 64 + std::countr_zero(w)];
         return s;
     };
     V3 c0;

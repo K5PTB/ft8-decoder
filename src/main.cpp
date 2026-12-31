@@ -7,6 +7,10 @@
 #include "ft4.h"
 #include "ft8.h"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -409,6 +413,10 @@ int main(int argc, char** argv)
             std::printf("ft8dec %s\n", FT8DEC_VERSION);
             return 0;
         }
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);    // frames, not text
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     unsigned char hdr[8];
     if (!readAll(hdr, 8) || std::memcmp(hdr, "WSJT", 4) != 0 || hdr[4] != 0 || hdr[5] != 1 || hdr[6] != 12 || hdr[7] != 0) {
         std::printf("{\"v\":1,\"t\":\"error\",\"msg\":\"bad session header\"}\n");

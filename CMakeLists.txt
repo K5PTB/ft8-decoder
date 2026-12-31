@@ -1,12 +1,21 @@
 cmake_minimum_required(VERSION 3.20)
+if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)   # Windows: one program file, no runtime to install
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 project(ft8dec LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
-add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+if(MSVC)
+  set(CMAKE_CXX_FLAGS_RELEASE "/O2 /DNDEBUG")
+  add_compile_options(/W3 /utf-8 /wd4244 /wd4267 /wd4305)   # narrowing that is meant
+  add_compile_definitions(_USE_MATH_DEFINES NOMINMAX _CRT_SECURE_NO_WARNINGS)
+else()
+  set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
 # Complex multiplies as plain arithmetic, not the NaN-recovering library call (__mulsc3): the values are never NaN or
 # infinite, the results are the same bits, and the decoder is faster
 include(CheckCXXCompilerFlag)
