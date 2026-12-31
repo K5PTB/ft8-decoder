@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -71,8 +72,11 @@ public:
     // audio: 180000 samples (15 s). slot: its number since some epoch (the parity tells even from odd).
     // stop > 0: an early stage on the first `stop` samples (jt9's 41 and 47), which a set `cancel` cuts short between
     // passes; it changes nothing the slot's final decode reads but the hash table of calls.
+    // sofar: the final decode hands it what it has before each of its slow steps, all of it each time; the result has these
+    // too, with their SNRs measured again, but for a rare one that a later decode shows to be false.
+    using SoFar = std::function<void(const std::vector<Ft8Decode>&)>;
     std::vector<Ft8Decode> decode(const float* audio, long slot, const Ft8Options& opt, const Station& st, int stop = 0,
-                                  const std::atomic<bool>* cancel = nullptr);
+                                  const std::atomic<bool>* cancel = nullptr, const SoFar& sofar = {});
 
     struct Impl;
 private:

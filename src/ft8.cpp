@@ -1453,7 +1453,7 @@ std::vector<float> reportNoise(const float* residual, int samples = NMAX)
 }
 
 std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const Ft8Options& opt, const Station& st,
-                                          int stop, const std::atomic<bool>* cancel)
+                                          int stop, const std::atomic<bool>* cancel, const SoFar& sofar)
 {
     AetherSDR::ft8SetStation(d->book, st.myCall, st.hisCall);
     // An early stage (stop > 0) decodes the slot's first `stop` samples: the passes, a7 and a8, no refinement, and it
@@ -1690,6 +1690,79 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         std::fprintf(stderr, "phase %ld %s %.0f ms, %zu decodes\n", slot, what, std::chrono::duration<double, std::milli>(t - t0).count(), out.size());
         t0 = t;
     };
+    // What the slot's decodes are reported as: SNRs against the noise left in the slot (the decoder's gates keep their own
+    // estimate), and a last look at each; one that fails it loses its message.
+    auto report = [&](std::vector<Ft8Decode>& v) {
+        if (v.empty()) return;
+        const std::vector<float> noise = reportNoise(dd.data(), len);
+        // Noise in the fit, against the noise in 2500 Hz: 2 |a|^2 of the amplitude, averaged over 60-sample blocks and
+        // then a cos^2 window of 4000 samples (subtract's nfilt), so 2 / 60 * sum w^2 / (sum w)^2, times 6000 / 2500.
+        static const double fitNoise = [] {
+            const double hw = 4000 / 2.0 / 60;
+            double s1 = 0, s2 = 0;
+            for (int j = -int(hw); j <= int(hw); ++j) {
+                const double w = std::pow(std::cos(M_PI * j / (2 * hw)), 2);
+                s1 += w;
+                s2 += w * w;
+            }
+            const char* e = std::getenv("FT8DEC_SNR_FITNOISE");
+            return e ? std::atof(e) : 2.0 / 60 * s2 / (s1 * s1) * 6000.0 / 2500.0;
+        }();
+        for (Ft8Decode& r : v) {
+            const int nstart = nint((r.dt + 0.5) * 12000);
+            const Sig* g = nullptr;
+            for (const Sig& x : sigs)
+                if (std::fabs(x.f0 - r.hz) < 0.01 && std::abs(x.nstart - nstart) <= 1) { g = &x; break; }
+            if (!g) continue;
+            const int bin = std::clamp(nint((g->f0 + 22) / kDf) - 1, 0, NH1 - 1);
+            // the fitted power holds the noise the smoothed amplitude lets through: take it off (jt9's "- 1")
+            const double ratio = g->power / (std::max(noise[bin], 1e-12f) * 2500.0 / 6000.0) - fitNoise;
+            const double snr = 10 * std::log10(std::max(ratio, 1e-3));
+            r.snr = std::max(r.ap == 8 ? -30 : -25, nint(snr));
+            // The plausibility check again, now that the SNR is right (the decoder's own estimate reads high in band
+            // noise, which let rare message types through), and an EU VHF contest message with neither call known
+            const std::string was = r.message;
+            if (r.ap >= 1 && opt.weakCheck && !opt.contest && rGrid(r.message)) r.message.clear();
+            if (g->checkable && opt.weakCheck &&
+                ((snr < -10 && !plausibleWeak(r.message, g->bits.data(), opt.contest, opt.hound, snr)) ||
+                 (!opt.contest && noCallKnown(r.message, g->bits.data()))))
+                r.message.clear();
+            if (std::getenv("FT8DEC_DEBUG"))
+                std::fprintf(stderr, "report %s: %.1f dB%s\n", was.c_str(), snr, r.message.empty() ? " (dropped)" : "");
+        }
+        // An AP decode that assumed the message is for the operator (types 2-6), lying on a signal something else
+        // decoded (within 3 Hz and 0.3 s), is a false one: the other decode explains that signal.
+        for (Ft8Decode& r : v) {
+            if (r.ap < 2 || r.ap > 6 || r.message.empty()) continue;
+            for (const Ft8Decode& x : v)
+                if (&x != &r && !x.message.empty() && (x.ap < 2 || x.ap > 6) && std::fabs(x.hz - r.hz) <= 3 &&
+                    std::fabs(x.dt - r.dt) <= 0.3f) {
+                    if (std::getenv("FT8DEC_DEBUG"))
+                        std::fprintf(stderr, "dropped %s: on the signal of %s\n", r.message.c_str(), x.message.c_str());
+                    r.message.clear();
+                    break;
+                }
+        }
+    };
+    auto dropEmpty = [](std::vector<Ft8Decode>& v) {
+        v.erase(std::remove_if(v.begin(), v.end(), [](const Ft8Decode& r) { return r.message.empty(); }), v.end());
+    };
+    // The final stage hands over what it has before each slow step, so that a slow computer does not hold a reply back.
+    // Before the refinement only the messages with my call: the noise still holds what neighbors left, so SNRs read low
+    // there (3 to 6 dB for one in twenty), which is worth it only for a reply.
+    auto sendSoFar = [&](bool mine) {
+        if (early || !sofar) return;
+        auto toMe = [&](const Ft8Decode& r) {
+            return st.myCall.size() >= 3 && (" " + r.message + " ").find(" " + st.myCall + " ") != std::string::npos;
+        };
+        if (mine ? std::none_of(out.begin(), out.end(), toMe) : out.empty()) return;
+        std::vector<Ft8Decode> v = out;
+        report(v);
+        dropEmpty(v);
+        if (mine) v.erase(std::remove_if(v.begin(), v.end(), [&](const Ft8Decode& r) { return !toMe(r); }), v.end());
+        sofar(v);
+        ph("send so far");
+    };
     ph("setup");
     if (opt.carriers) {
         const int nc = removeCarriers(dd.data(), opt.lowHz, opt.highHz);
@@ -1708,6 +1781,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     }
     if (!cancelled()) a7();
     ph("a7");
+    if (opt.refine) sendSoFar(true);
     for (int k = 0; !early && opt.refine && k < opt.extraPasses; ++k) {
         refine();
         ph("refine");
@@ -1734,6 +1808,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         }
     }
     ph("a8");
+    if (opt.iterative && opt.depth >= 3) sendSoFar(false);
     // Last, on what is left: demodulation and decoding in turns, then a normal pass if that took anything out
     for (int k = 0; !early && opt.iterative && opt.depth >= 3 && k < 3; ++k) {
         const Spectrum sp = spectrum(dd.data(), len, threads);
@@ -1833,62 +1908,11 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
             if (keep[i]) d->left[seq].push_back(std::move(fronts[i]));
         d->leftSlot[seq] = slot;
     }
-    // Reported SNRs, against the noise left in the slot (the decoder's gates above keep their own estimate)
-    if (!out.empty()) {
-        const std::vector<float> noise = reportNoise(dd.data(), len);
-        // Noise in the fit, against the noise in 2500 Hz: 2 |a|^2 of the amplitude, averaged over 60-sample blocks and
-        // then a cos^2 window of 4000 samples (subtract's nfilt), so 2 / 60 * sum w^2 / (sum w)^2, times 6000 / 2500.
-        static const double fitNoise = [] {
-            const double hw = 4000 / 2.0 / 60;
-            double s1 = 0, s2 = 0;
-            for (int j = -int(hw); j <= int(hw); ++j) {
-                const double w = std::pow(std::cos(M_PI * j / (2 * hw)), 2);
-                s1 += w;
-                s2 += w * w;
-            }
-            const char* e = std::getenv("FT8DEC_SNR_FITNOISE");
-            return e ? std::atof(e) : 2.0 / 60 * s2 / (s1 * s1) * 6000.0 / 2500.0;
-        }();
-        for (Ft8Decode& r : out) {
-            const int nstart = nint((r.dt + 0.5) * 12000);
-            const Sig* g = nullptr;
-            for (const Sig& x : sigs)
-                if (std::fabs(x.f0 - r.hz) < 0.01 && std::abs(x.nstart - nstart) <= 1) { g = &x; break; }
-            if (!g) continue;
-            const int bin = std::clamp(nint((g->f0 + 22) / kDf) - 1, 0, NH1 - 1);
-            // the fitted power holds the noise the smoothed amplitude lets through: take it off (jt9's "- 1")
-            const double ratio = g->power / (std::max(noise[bin], 1e-12f) * 2500.0 / 6000.0) - fitNoise;
-            const double snr = 10 * std::log10(std::max(ratio, 1e-3));
-            r.snr = std::max(r.ap == 8 ? -30 : -25, nint(snr));
-            // The plausibility check again, now that the SNR is right (the decoder's own estimate reads high in band
-            // noise, which let rare message types through), and an EU VHF contest message with neither call known
-            const std::string was = r.message;
-            if (r.ap >= 1 && opt.weakCheck && !opt.contest && rGrid(r.message)) r.message.clear();
-            if (g->checkable && opt.weakCheck &&
-                ((snr < -10 && !plausibleWeak(r.message, g->bits.data(), opt.contest, opt.hound, snr)) ||
-                 (!opt.contest && noCallKnown(r.message, g->bits.data()))))
-                r.message.clear();
-            if (std::getenv("FT8DEC_DEBUG"))
-                std::fprintf(stderr, "report %s: %.1f dB%s\n", was.c_str(), snr, r.message.empty() ? " (dropped)" : "");
-        }
-        // An AP decode that assumed the message is for the operator (types 2-6), lying on a signal something else
-        // decoded (within 3 Hz and 0.3 s), is a false one: the other decode explains that signal.
-        for (Ft8Decode& r : out) {
-            if (r.ap < 2 || r.ap > 6 || r.message.empty()) continue;
-            for (const Ft8Decode& x : out)
-                if (&x != &r && !x.message.empty() && (x.ap < 2 || x.ap > 6) && std::fabs(x.hz - r.hz) <= 3 &&
-                    std::fabs(x.dt - r.dt) <= 0.3f) {
-                    if (std::getenv("FT8DEC_DEBUG"))
-                        std::fprintf(stderr, "dropped %s: on the signal of %s\n", r.message.c_str(), x.message.c_str());
-                    r.message.clear();
-                    break;
-                }
-        }
-        for (const Ft8Decode& r : out)
-            if (r.message.empty())
-                now.erase(std::remove_if(now.begin(), now.end(), [&](const A7Entry& e) { return e.hz == r.hz && e.dt == r.dt; }), now.end());
-        out.erase(std::remove_if(out.begin(), out.end(), [](const Ft8Decode& r) { return r.message.empty(); }), out.end());
-    }
+    report(out);
+    for (const Ft8Decode& r : out)
+        if (r.message.empty())
+            now.erase(std::remove_if(now.begin(), now.end(), [&](const A7Entry& e) { return e.hz == r.hz && e.dt == r.dt; }), now.end());
+    dropEmpty(out);
     ph("combine + report");
     if (early) return out;
     d->a7[seq] = now;

@@ -199,7 +199,10 @@ private:
                     r.ap, r.hardErrors, j.stage, r.pass));
         };
         if (j.mode == "FT8") {
-            for (const auto& r : ft8_.decode(j.audio.data(), j.slot, j.opt, j.st, j.stop, &cancel_)) put(r);
+            static const bool atOnce = [] { const char* e = std::getenv("FT8DEC_SOFAR"); return e && *e == '0'; }();
+            dec::Ft8Decoder::SoFar sofar;
+            if (!atOnce) sofar = [&](const std::vector<dec::Ft8Decode>& v) { for (const auto& r : v) put(r); };
+            for (const auto& r : ft8_.decode(j.audio.data(), j.slot, j.opt, j.st, j.stop, &cancel_, sofar)) put(r);
         } else if (j.mode == "FT4") {
             for (const auto& r : ft4_.decode(j.audio.data(), j.slot, j.opt, j.st)) put(r);
         } else {

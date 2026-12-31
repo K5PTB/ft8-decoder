@@ -121,6 +121,19 @@ if os.path.exists(f):
     ok = off and not on
     print(f"{'ok  ' if ok else 'FAIL'} early stages: the false K5PTB JA2TKG +07 is dropped, and made without the check")
     bad += not ok
+# The final stage sends its decodes before its slow steps: the same decodes, none twice, and most of them well before the end.
+import time
+def timed(**env):
+    p = subprocess.Popen([P], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, **env))
+    p.stdin.write(H + cfg(mode="FT8", depth=3, mycall="K5PTB", mygrid="EM13", ft8_ap_on=True, multithreaded_ft8=False) + fr(1, pcm)); p.stdin.close()
+    t = [(time.time(), json.loads(l)) for l in p.stdout]; p.wait()
+    end = next(x for x, l in t if l["t"] == "decode_finished")
+    return [(end - x, l["message"]) for x, l in t if l["t"] == "decode"]
+soon, once = timed(FT8DEC_SOFAR="1"), timed(FT8DEC_SOFAR="0")
+early = lambda r: sum(x > 0.1 for x, _ in r)
+ok = sorted(m for _, m in soon) == sorted(m for _, m in once) and len({m for _, m in soon}) == len(soon) and early(soon) >= 0.8 * len(soon) and early(once) == 0
+print(f"{'ok  ' if ok else 'FAIL'} decodes are sent before the slow last steps: {early(soon)} of {len(soon)} over 0.1 s before the end (at once: {early(once)} of {len(once)})")
+bad += not ok
 # Live audio, as AetherSDR streams it: a discontinuity and a label at each period's start, small frames, the stages at
 # 41, 47 and 50 half-symbols (FT4: 21). After each stage's audio the test waits for `busy` false, as real time would
 # give the decoder time; so no stage is skipped and the result does not depend on the machine's speed.
