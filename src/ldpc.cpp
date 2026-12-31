@@ -1,5 +1,6 @@
 // (174,91) LDPC: see ldpc.h. The algorithms follow WSJT-X 3.0.2 (GPL-3.0); WSJT-X and its modes are Copyright (C)
 // 2001-2026 by Joseph Taylor, K1JT, and other members of the WSJT Development Group.
+#include "fastmath.h"
 #include "ldpc.h"
 
 #include "code174_tables.h"
@@ -247,7 +248,7 @@ bool bpSoft(const Llr& llr, int iterations, Llr& out, Bits174& cw)
         for (int j = 0; j < kM; ++j)
             for (int r = 0; r < t.nrw[j]; ++r) {
                 const int b = t.nm[j][r];
-                th[j][r] = std::tanh(-(out[b] - tov[b][t.checkSlot[j][r]]) / 2);
+                th[j][r] = fastTanh(-(out[b] - tov[b][t.checkSlot[j][r]]) / 2);
             }
         for (int b = 0; b < kN; ++b)
             for (int q = 0; q < 3; ++q) {
@@ -314,7 +315,7 @@ DecodeResult decode174(const Llr& llr, const uint8_t* apmask, const DecodeOption
             for (int r = 0; r < t.nrw[j]; ++r) {
                 const int b = t.nm[j][r];
                 toc[j][r] = zn[b] - tov[b][t.checkSlot[j][r]];
-                th[j][r] = std::tanh(-toc[j][r] / 2);
+                th[j][r] = fastTanh(-toc[j][r] / 2);
             }
         for (int b = 0; b < kN; ++b)
             for (int q = 0; q < 3; ++q) {

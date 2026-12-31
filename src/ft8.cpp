@@ -1,5 +1,6 @@
 // FT8 receive; see ft8.h. Derived from WSJT-X (GPL-3.0); WSJT-X and its modes are Copyright (C) 2001-2026 by Joseph
 // Taylor, K1JT, and other members of the WSJT Development Group.
+#include "fastmath.h"
 #include "ft8.h"
 #include <chrono>
 
@@ -559,7 +560,7 @@ struct Metrics {
     std::array<std::array<float, 8>, NN> w{};         // that noise (weightedLikelihoods); 0 for a symbol without audio
 };
 
-double logI0(double x)
+double logI0Exact(double x)
 {
     x = std::fabs(x);
     if (x < 3.75) {
@@ -570,6 +571,13 @@ double logI0(double x)
     return x - 0.5 * std::log(x) +
            std::log(0.39894228 + y * (0.1328592e-1 + y * (0.225319e-2 + y * (-0.157565e-2 + y * (0.916281e-2 + y * (-0.2057706e-1 +
                     y * (0.2635537e-1 + y * (-0.1647633e-1 + y * 0.392377e-2))))))));
+}
+
+// log I0(x) for x >= 0: x less a smooth part, from a table below 16 and its asymptote above.
+inline double logI0(double x)
+{
+    static const SmallTable less([](double v) { return v - logI0Exact(v); }, 0.f);
+    return x < 16 ? x - less(float(x)) : x - 0.5 * std::log(2 * M_PI * x) + 1 / (8 * x);
 }
 
 // Beyond WSJT-X: noncoherent likelihoods. Each tone hypothesis scores log I0(2 A |r| / s2), with s2 the noise power per tone
@@ -596,7 +604,7 @@ void likelihoods(const Front& F, Metrics& M)
         const double a2 = double(w[w.size() / 2]) * w[w.size() / 2] - s2;
         A[k] = std::sqrt(std::max(a2, 0.05 * s2));
     }
-    auto lse = [](double a, double b) { return a > b ? a + std::log1p(std::exp(b - a)) : b + std::log1p(std::exp(a - b)); };
+    auto lse = [](double a, double b) { return logAddExp(a, b); };
     for (int nsym : {1, 3}) {
         auto& out = nsym == 1 ? M.f : M.g;
         const int nt = 1 << (3 * nsym), nb = 3 * nsym;
@@ -613,7 +621,7 @@ void likelihoods(const Front& F, Metrics& M)
                         const int sh = 3 * (nsym - 1 - j);
                         z += cs[std::min(ks + j, NN - 1)][gray[(i >> sh) & 7]];
                     }
-                    L[i] = logI0(2 * amp * std::abs(z) / s2);
+                    L[i] = logI0(2 * amp * mag(z) / s2);
                 }
                 for (int ib = 0; ib < nb; ++ib) {
                     const int pos = 3 * k + ihalf * 87 + ib;
@@ -682,7 +690,7 @@ void weightedLikelihoods(const Front& F, Metrics& M)
         all.insert(all.end(), W[k].begin(), W[k].end());
     }
     const double mw = median(all), a2 = std::max(median(top) - mw, 0.3 * mw), a = std::sqrt(a2);
-    auto lse = [](double x, double y) { return x > y ? x + std::log1p(std::exp(y - x)) : y + std::log1p(std::exp(x - y)); };
+    auto lse = [](double x, double y) { return logAddExp(x, y); };
     for (int nsym : {1, 3}) {
         auto& out = nsym == 1 ? M.h : M.i;
         const int nt = 1 << (3 * nsym), nb = 3 * nsym;
@@ -699,7 +707,7 @@ void weightedLikelihoods(const Front& F, Metrics& M)
                         z += std::complex<double>(F.cs[s][t]) / W[s][t];
                         den += 1 / W[s][t];
                     }
-                    L[i] = logI0(2 * a * std::abs(z)) - a2 * den;
+                    L[i] = logI0(2 * a * mag(z)) - a2 * den;
                 }
                 for (int ib = 0; ib < nb; ++ib) {
                     const int pos = 3 * k + ihalf * 87 + ib;
@@ -732,16 +740,16 @@ Metrics metrics(const Front& F, int imetric, const Front* G = nullptr)
                 for (int i = 0; i < nt; ++i) {
                     const int i1 = i / 64, i2 = (i & 63) / 8, i3 = i & 7;
                     float v;
-                    if (nsym == 1) v = std::abs(cs[ks][gray[i3]]);
-                    else if (nsym == 2) v = std::abs(cs[ks][gray[i2]] + cs[ks + 1][gray[i3]]);
-                    else v = std::abs(cs[ks][gray[i1]] + cs[ks + 1][gray[i2]] + cs[ks + 2][gray[i3]]);
+                    if (nsym == 1) v = mag(cs[ks][gray[i3]]);
+                    else if (nsym == 2) v = mag(cs[ks][gray[i2]] + cs[ks + 1][gray[i3]]);
+                    else v = mag(cs[ks][gray[i1]] + cs[ks + 1][gray[i2]] + cs[ks + 2][gray[i3]]);
                     s2[i] = imetric == 2 ? v * v : v;
                     if (G) {
                         const auto& g = G->cs;
                         float u;
-                        if (nsym == 1) u = std::abs(g[ks][gray[i3]]);
-                        else if (nsym == 2) u = std::abs(g[ks][gray[i2]] + g[ks + 1][gray[i3]]);
-                        else u = std::abs(g[ks][gray[i1]] + g[ks + 1][gray[i2]] + g[ks + 2][gray[i3]]);
+                        if (nsym == 1) u = mag(g[ks][gray[i3]]);
+                        else if (nsym == 2) u = mag(g[ks][gray[i2]] + g[ks + 1][gray[i3]]);
+                        else u = mag(g[ks][gray[i1]] + g[ks + 1][gray[i2]] + g[ks + 2][gray[i3]]);
                         s2[i] += u * u;
                     }
                 }
@@ -1068,7 +1076,7 @@ Try iterativeDecode(const Big& big, const Cand& c, const Ctx& ctx)
         }
     Llr first;
     std::copy(M.i.begin(), M.i.end(), first.begin());
-    auto lse = [](float a, float b) { return a > b ? a + std::log1p(std::exp(b - a)) : b + std::log1p(std::exp(a - b)); };
+    auto lse = [](float a, float b) { return logAddExp(a, b); };
     auto done = [&](const Bits174& cw, int hard, float dmin, int how) {
         if (hard > 36 || std::none_of(cw.begin(), cw.end(), [](uint8_t b) { return b != 0; }) || !acceptable(cw.data())) return false;
         r.ok = true;

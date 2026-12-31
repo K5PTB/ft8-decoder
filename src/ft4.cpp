@@ -1,5 +1,6 @@
 // FT4 receive; see ft4.h. Derived from WSJT-X (GPL-3.0); WSJT-X and its modes are Copyright (C) 2001-2026 by Joseph
 // Taylor, K1JT, and other members of the WSJT Development Group.
+#include "fastmath.h"
 #include "ft4.h"
 
 #include "Ft4Encode.h"
@@ -229,7 +230,7 @@ float sync4d(const cf* cd, int i0, const cf* twk)
             if (npts > 16)
                 for (int m = 0; m < npts; ++m) z += cd[i1 + 2 * m] * std::conj(c[m]);
         }
-        sync += std::abs(z * fac);
+        sync += mag(z * fac);
     }
     return sync;
 }
@@ -279,9 +280,9 @@ bool bitmetrics(const cf* cd, int imetric, Bm& bm)
             for (int i = 0; i < nt; ++i) {
                 const int i1 = i / 64, i2 = (i & 63) / 16, i3 = (i & 15) / 4, i4 = i & 3;
                 float v;
-                if (nsym == 1) v = std::abs(cs[ks][gray4[i4]]);
-                else if (nsym == 2) v = std::abs(cs[ks][gray4[i3]] + cs[ks + 1][gray4[i4]]);
-                else v = std::abs(cs[ks][gray4[i1]] + cs[ks + 1][gray4[i2]] + cs[ks + 2][gray4[i3]] + cs[ks + 3][gray4[i4]]);
+                if (nsym == 1) v = mag(cs[ks][gray4[i4]]);
+                else if (nsym == 2) v = mag(cs[ks][gray4[i3]] + cs[ks + 1][gray4[i4]]);
+                else v = mag(cs[ks][gray4[i1]] + cs[ks + 1][gray4[i2]] + cs[ks + 2][gray4[i3]] + cs[ks + 3][gray4[i4]]);
                 s2[i] = imetric == 2 ? v * v : v;
             }
             const int ipt = ks * 2;
