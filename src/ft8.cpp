@@ -1321,8 +1321,10 @@ A8Try a8Decode(const Big& big, const Station& st, bool bothRr73, int threads, fl
         if (best[m].spk > best[bm].spk) bm = int(m);
     const Best& b = best[bm];
     if (std::fabs(b.fpk) > 5.f) return r;
+    float second = 0;
     for (size_t m = 0; m < msgs.size(); ++m)
-        if (msgs[m].bits != msgs[bm].bits && best[m].spk > runnerUp * b.spk) return r;
+        if (msgs[m].bits != msgs[bm].bits) second = std::max(second, best[m].spk);
+    if (second > runnerUp * b.spk) return r;
     // symbol by symbol, retuned to the found frequency
     const auto tone = tonesOf(msgs[bm].bits.data());
     double plog = 0, ssync = 0, ssig = 0, sbig = 0;
@@ -1350,6 +1352,8 @@ A8Try a8Decode(const Big& big, const Station& st, bool bothRr73, int threads, fl
     if (nsum < NN) plog += (NN - nsum) * std::log(0.125);
     const double sigobig = sbig > 0 ? (ssync + ssig) / sbig : 0;
     if (nhard > 54 || plog < -159 || sigobig < 0.71) return r;
+    // A message of the DX station to someone else fits all of mine about equally: with a close second, the fit must be better.
+    if (second > 0.8f * b.spk && sigobig < 0.77) return r;
     r.ok = true;
     r.text = msgs[bm].text;
     r.tone = tone;

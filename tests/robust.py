@@ -118,8 +118,8 @@ f = os.path.expanduser("~/ft8-bench/recordings/20m-ft8-day-agcoff/261229_160545.
 if os.path.exists(f):
     st = dict(his_call="JA2TKG", his_grid="OB06", progress=3, rx_hz=1153)
     on, off = (any("JA2TKG" in m for m in bench_file(f, st, FT8DEC_STAGES="1", FT8DEC_APCHECK=v)) for v in ("1", "2"))
-    ok = off and not on
-    print(f"{'ok  ' if ok else 'FAIL'} early stages: the false K5PTB JA2TKG +07 is dropped, and made without the check")
+    ok = not off and not on   # two checks drop it, each alone: the 90% limit of the early stages, and the better fit asked for when another message is close
+    print(f"{'ok  ' if ok else 'FAIL'} early stages: the false K5PTB JA2TKG +07 is dropped, with and without the early limit")
     bad += not ok
 # The final stage sends its decodes before its slow steps: the same decodes, none twice, and most of them well before the end.
 import time
@@ -145,6 +145,19 @@ if os.path.exists(data + "qso-FT8.json"):
     on, off = ([x for f in q for x in dxto(f, v)] for v in ("1", "0"))
     ok = len(on) > len(off) and all(0 <= x["ap"] <= 9 for x in on) and any(x["ap"] == 9 for x in on)
     print(f"{'ok  ' if ok else 'FAIL'} the DX station's RR73 to someone else at -22 dB: {len(on)} of {len(q)} (without following it {len(off)})")
+    bad += not ok
+# A weak message of the DX station to someone else must not be read as one to me: a8 did on these two (W1AW UB1CCL +29, W1AW JA1SKG +03).
+held = os.path.expanduser("~/ft8-bench/data/check-full/qso-FT8.json")
+if os.path.exists(held):
+    q = [f for f in json.load(open(held)) if f["wavs"][0].endswith(("-24_27.wav", "-22_17.wav"))]
+    def mine(f, my):
+        st = f["station"]
+        out = subprocess.run([P], input=H + cfg(mode="FT8", depth=3, mycall=my, mygrid="FN31", his_call=st["his_call"], his_grid=st["his_grid"], qso_progress_state=1,
+                             rxfreq=st["rx_hz"], ft8_ap_on=True) + fr(1, wave.open(f["wavs"][0]).readframes(180000)), capture_output=True).stdout.decode()
+        return [l["message"] for l in map(json.loads, out.splitlines()) if l["t"] == "decode" and l["message"].startswith(my + " ")]
+    wrong, right = ([m for f in q for m in mine(f, my)] for my in ("W1AW", "K5PTB"))
+    ok = not wrong and sorted(right) == sorted(f["signals"][0]["msg"] for f in q) == ["K5PTB JA1SKG -12", "K5PTB UB1CCL -02"]
+    print(f"{'ok  ' if ok else 'FAIL'} the DX station's messages to someone else are not read as replies to me: {wrong} (to the right station: {right})")
     bad += not ok
 # Two stations on one frequency at different times (WSJT-Z's idea): a second start time is tried on each frequency.
 f = data + "inject-FT8/261229_162800_-8_28.wav"
