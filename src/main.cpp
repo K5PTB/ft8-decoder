@@ -200,7 +200,7 @@ private:
             say(fmt("{\"v\":1,\"t\":\"decode\",\"mode\":%s,\"time\":%s,\"snr\":%d,\"dt\":%.3f,\"freq\":%d,\"message\":%s,"
                     "\"ap\":%d,\"hard\":%d,\"pass\":%d,\"step\":%d}",
                     jstr(j.mode).c_str(), jstr(j.label).c_str(), r.snr, r.dt, int(std::lround(r.hz)), jstr(r.message).c_str(),
-                    r.ap, r.hardErrors, j.stage, r.pass));
+                    std::min(r.ap, 9), r.hardErrors, j.stage, r.pass));   // 9: the DX station to others (34 to 36 inside); one digit, as jt9's
         };
         if (j.mode == "FT8") {
             static const bool atOnce = [] { const char* e = std::getenv("FT8DEC_SOFAR"); return e && *e == '0'; }();
@@ -448,6 +448,8 @@ int main(int argc, char** argv)
     if (const char* e = std::getenv("FT8DEC_FINESYNC")) s.opt.fineSync = std::atoi(e);
     if (const char* e = std::getenv("FT8DEC_ITERATIVE")) s.opt.iterative = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_APCHECK")) s.opt.apCheck = std::atoi(e);
+    if (const char* e = std::getenv("FT8DEC_DT2")) s.opt.secondStart = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FT8DEC_DXTRACK")) s.opt.dxTrack = std::atoi(e) != 0;
     if (const char* e = std::getenv("FT8DEC_WEIGHTED")) s.opt.weighted = std::atoi(e);
     if (const char* e = std::getenv("FT8DEC_BOTH_RR73")) s.opt.bothRr73 = std::atoi(e) != 0;
     std::vector<char> body;

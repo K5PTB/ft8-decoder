@@ -85,14 +85,15 @@ Spectrum spectrum(const float* dd, int samples = NMAX, int threads = 1)
     return sp;
 }
 
-std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin, int nfqso, int maxcand)
+std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin, int nfqso, int maxcand, bool secondStart)
 {
     const int ia = std::max(1, nint(nfa / kDf)), ib = std::min(nint(nfb / kDf), NH1 - 14);
     const int jstrt = int(0.5f / kTstep);
     const int iz = ib - ia + 1;
     if (iz < 1) return {};
     std::vector<float> red(NH1 + 1, 0.f), red2(NH1 + 1, 0.f);
-    std::vector<int> jpeak(NH1 + 1, 0), jpeak2(NH1 + 1, 0);
+    std::vector<int> jpeak(NH1 + 1, 0), jpeak2(NH1 + 1, 0), jpeak3(NH1 + 1, 0);
+    std::vector<float> red3(NH1 + 1, 0.f);
     std::vector<float> row(2 * JZ + 1);
     for (int i = ia; i <= ib; ++i) {
         for (int j = -JZ; j <= JZ; ++j) {
@@ -131,6 +132,12 @@ std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin
         red[i] = row[b1 + JZ];
         jpeak2[i] = b2;
         red2[i] = row[b2 + JZ];
+        if (secondStart) {   // as WSJT-Z: the best start at least 0.2 s from those two: another station on this frequency
+            int b3 = -JZ - 1;
+            for (int j = -JZ; j <= JZ; ++j)
+                if (std::abs(j - b1) > 4 && std::abs(j - b2) > 4 && !std::isnan(row[j + JZ]) && (b3 < -JZ || row[j + JZ] > row[b3 + JZ])) b3 = j;
+            if (b3 >= -JZ) { jpeak3[i] = b3; red3[i] = row[b3 + JZ]; }
+        }
     }
     std::vector<int> o1(iz), o2(iz);
     std::iota(o1.begin(), o1.end(), 0);
@@ -143,6 +150,7 @@ std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin
     for (int i = ia; i <= ib; ++i) {
         red[i] /= base;
         red2[i] /= base2;
+        red3[i] /= base2;
     }
     std::vector<Cand> c0;
     for (int i = 1; i <= std::min(1000, iz); ++i) {
@@ -153,6 +161,11 @@ std::vector<Cand> candidates(const Spectrum& sp, int nfa, int nfb, float syncmin
         if (int(c0.size()) >= 1000) break;
         if (red2[n] >= syncmin && !std::isnan(red2[n])) c0.push_back({n * kDf, (jpeak2[n] - 0.5f) * kTstep, red2[n]});
     }
+    if (secondStart)
+        for (int i = 1; i <= iz && int(c0.size()) < 1000; ++i) {
+            const int n = ia + o2[iz - i];
+            if (red3[n] >= std::max(syncmin, 1.3f)) c0.push_back({n * kDf, (jpeak3[n] - 0.5f) * kTstep, red3[n]});
+        }
     for (size_t i = 1; i < c0.size(); ++i)
         for (size_t j = 0; j < i; ++j) {
             const float fd = std::fabs(c0[i].hz) - std::fabs(c0[j].hz), td = std::fabs(c0[i].dt - c0[j].dt);
@@ -330,6 +343,8 @@ ApInfo apset(const Station& st)
     return a;
 }
 
+constexpr int kApDxAny = 34, kApDx73 = 35, kApDxRr73 = 36;   // ??? DX ???, ??? DX 73, ??? DX RR73 (35, 36: WSJT-X's numbers)
+constexpr bool assumesCall(int ap) { return (ap >= 2 && ap <= 6) || ap >= kApDxAny; }
 constexpr int8_t kCq[29] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
 constexpr int8_t kRrr[19] = {0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1};
 constexpr int8_t k73[19] = {0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1};
@@ -850,6 +865,9 @@ bool myCallSupported(const Support& s, float dmin)
 bool dxCallSupported(const Support& s, int type)
 {
     if (!s.ok) return false;
+    // What the DX station sends to others: 67 real messages against 13 false ones; held back, 71 real (97% kept), 11 false (none kept)
+    if (type == kApDxAny) return 0.199 * s.peak + 34.21 * s.rest + 6.12 * s.dx >= 37.8;
+    if (type > kApDxAny) return 0.506 * s.peak + 12.45 * s.rest + 5.19 * s.dx >= 30.5;
     if (type == 3) return 0.370 * s.peak + 12.09 * s.rest + 3.35 * s.dx + 1.14 * s.my29 >= 22.15;
     return 0.295 * s.peak + 12.24 * s.rest + 5.06 * s.dx + 1.79 * s.my29 >= 16.8;
 }
@@ -892,6 +910,14 @@ Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool f
         passes.push_back({(ip - 5) % 2 == 1 ? &ma : &mc, type, false});
         if (type == 6 && opt.bothRr73) passes.push_back({(ip - 5) % 2 == 1 ? &ma : &mc, type, true});
     }
+    // Beyond WSJT-X's standard decoder: the DX station's messages to others (the last ones in every progress state).
+    // WSJT-X's multithreaded decoder (from JTDX) does this for RR73 and 73.
+    if (opt.dxTrack && opt.ap && !opt.apCqOnly && ctx.ap.haveDx)
+        for (const int type : {kApDxAny, kApDxRr73, kApDx73})
+            for (const auto* set : {&ma, &mc}) {
+                passes.push_back({set, type, false});
+                if (type == kApDxRr73 && opt.bothRr73) passes.push_back({set, type, true});
+            }
     const int napwid = opt.apWidthHz;
     int passNo = 0;
     for (const Pass& p : passes) {
@@ -914,9 +940,16 @@ Try ft8bAt(const Big& big, const Cand& cand, int imetric, const Ctx& ctx, bool f
                 for (int i = 0; i < 29; ++i) set(i, ctx.ap.sym[i]);
             if (t == 3)
                 for (int i = 0; i < 58; ++i) set(i, ctx.ap.sym[i]);
-            if (t <= 3) {
+            if (t >= kApDxAny) {
+                for (int i = 29; i < 58; ++i) set(i, ctx.ap.sym[i]);
+                if (t != kApDxAny) {
+                    const int8_t* tail = t == kApDx73 ? k73 : p.ack ? kRr73Ack : kRr73;
+                    for (int i = 0; i < 19; ++i) set(58 + i, 2 * tail[i] - 1);
+                }
+            }
+            if (t <= 3 || t == kApDxAny) {
                 set(74, -1); set(75, -1); set(76, 1);
-            } else {
+            } else if (t < kApDxAny) {
                 for (int i = 0; i < 58; ++i) set(i, ctx.ap.sym[i]);
                 const int8_t* tail = t == 4 ? kRrr : t == 5 ? k73 : p.ack ? kRr73Ack : kRr73;
                 for (int i = 0; i < 19; ++i) set(58 + i, 2 * tail[i] - 1);
@@ -1560,7 +1593,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         }
         const float* src = gate != 0 ? gated.data() : dd.data();
         const Spectrum spg = gate != 0 ? spectrum(src, NMAX, threads) : spectrum(src, len, threads);
-        const std::vector<Cand> cands = candidates(spg, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
+        const std::vector<Cand> cands = candidates(spg, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000, opt.secondStart);
         const Spectrum sp = gate != 0 ? spectrum(dd.data(), len, threads) : spg;   // the noise for SNRs: from the whole slot
         const Big big(src);
         std::vector<Try> tries(cands.size());
@@ -1610,7 +1643,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         for (size_t i = 0; i < tries.size(); ++i) {
             const Try& t = tries[i];
             if (!t.ok) continue;
-            if (t.ap >= 2 && t.ap <= 6 && (passNo == 1 || passNo == 41 || passNo == 42))
+            if (assumesCall(t.ap) && (passNo == 1 || passNo == 41 || passNo == 42))
                 later.push_back(i);
             else
                 now.push_back(i);
@@ -1741,9 +1774,9 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         // An AP decode that assumed the message is for the operator (types 2-6), lying on a signal something else
         // decoded (within 3 Hz and 0.3 s), is a false one: the other decode explains that signal.
         for (Ft8Decode& r : v) {
-            if (r.ap < 2 || r.ap > 6 || r.message.empty()) continue;
+            if (!assumesCall(r.ap) || r.message.empty()) continue;
             for (const Ft8Decode& x : v)
-                if (&x != &r && !x.message.empty() && (x.ap < 2 || x.ap > 6) && std::fabs(x.hz - r.hz) <= 3 &&
+                if (&x != &r && !x.message.empty() && !assumesCall(x.ap) && std::fabs(x.hz - r.hz) <= 3 &&
                     std::fabs(x.dt - r.dt) <= 0.3f) {
                     if (std::getenv("FT8DEC_DEBUG"))
                         std::fprintf(stderr, "dropped %s: on the signal of %s\n", r.message.c_str(), x.message.c_str());
@@ -1820,7 +1853,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     // Last, on what is left: demodulation and decoding in turns, then a normal pass if that took anything out
     for (int k = 0; !early && opt.iterative && opt.depth >= 3 && k < 3; ++k) {
         const Spectrum sp = spectrum(dd.data(), len, threads);
-        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000);
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 1000, opt.secondStart);
         const Big big(dd.data());
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = iterativeDecode(big, cands[i], ctx); });
@@ -1836,7 +1869,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
     }
     if (!early && opt.deep) {
         const Spectrum sp = spectrum(dd.data(), len, threads);
-        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300, opt.secondStart);
         const Big big(dd.data());
         std::vector<Try> tries(cands.size());
         parallel(int(cands.size()), threads, [&](int i) { tries[i] = deepDecode(big, cands[i], ctx); });
@@ -1898,7 +1931,7 @@ std::vector<Ft8Decode> Ft8Decoder::decode(const float* audio, long slot, const F
         }
         // keep this slot's undecoded signals for the next transmission
         const Spectrum sp = spectrum(dd.data(), len, threads);
-        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300);
+        const std::vector<Cand> cands = candidates(sp, opt.lowHz, opt.highHz, syncmin, st.rxHz, 300, opt.secondStart);
         const Big big(dd.data());
         std::vector<Front> fronts(cands.size());
         std::vector<char> keep(cands.size(), 0);

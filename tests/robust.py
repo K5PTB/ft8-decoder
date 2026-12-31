@@ -134,6 +134,25 @@ early = lambda r: sum(x > 0.1 for x, _ in r)
 ok = sorted(m for _, m in soon) == sorted(m for _, m in once) and len({m for _, m in soon}) == len(soon) and early(soon) >= 0.8 * len(soon) and early(once) == 0
 print(f"{'ok  ' if ok else 'FAIL'} decodes are sent before the slow last steps: {early(soon)} of {len(soon)} over 0.1 s before the end (at once: {early(once)} of {len(once)})")
 bad += not ok
+# The DX station working someone else: its messages are found with its call set, and not without following it; one digit for "ap".
+if os.path.exists(data + "qso-FT8.json"):
+    q = [f for f in json.load(open(data + "qso-FT8.json")) if f["signals"][0]["snr"] == -22 and f["signals"][0]["msg"].endswith("RR73")]
+    def dxto(f, v):   # the operator is W1AW here, so the message to K5PTB is one to a third station
+        st = f["station"]
+        out = subprocess.run([P], input=H + cfg(mode="FT8", depth=3, mycall="W1AW", mygrid="FN31", his_call=st["his_call"], his_grid=st["his_grid"], qso_progress_state=1,
+                             rxfreq=st["rx_hz"], ft8_ap_on=True) + fr(1, wave.open(f["wavs"][0]).readframes(180000)), capture_output=True, env=dict(os.environ, FT8DEC_DXTRACK=v)).stdout.decode()
+        return [l for l in map(json.loads, out.splitlines()) if l["t"] == "decode" and l["message"] == f["signals"][0]["msg"]]
+    on, off = ([x for f in q for x in dxto(f, v)] for v in ("1", "0"))
+    ok = len(on) > len(off) and all(0 <= x["ap"] <= 9 for x in on) and any(x["ap"] == 9 for x in on)
+    print(f"{'ok  ' if ok else 'FAIL'} the DX station's RR73 to someone else at -22 dB: {len(on)} of {len(q)} (without following it {len(off)})")
+    bad += not ok
+# Two stations on one frequency at different times (WSJT-Z's idea): a second start time is tried on each frequency.
+f = data + "inject-FT8/261229_162800_-8_28.wav"
+if os.path.exists(f):
+    on, off = ("CQ CT2HUU ID72" in bench_file(f, FT8DEC_DT2=v) for v in ("1", "0"))
+    ok = on and not off
+    print(f"{'ok  ' if ok else 'FAIL'} a second start time on each frequency: a -8 dB signal under another found, and not without it")
+    bad += not ok
 # Live audio, as AetherSDR streams it: a discontinuity and a label at each period's start, small frames, the stages at
 # 41, 47 and 50 half-symbols (FT4: 21). After each stage's audio the test waits for `busy` false, as real time would
 # give the decoder time; so no stage is skipped and the result does not depend on the machine's speed.

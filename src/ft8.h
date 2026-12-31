@@ -48,6 +48,8 @@ struct Ft8Options {
     bool latePass = true;  // a pass without the first 3.5 s
     bool carriers = true;  // steady carriers are taken out before decoding
     int apCheck = 1;       // a decode that assumes my call must be supported by the audio: 0 off, 1 all, 2 only type 2 (see supportOf)
+    bool dxTrack = true;   // AP for the DX station's messages to others: any, 73, RR73 (near the Rx frequency)
+    bool secondStart = true; // sync candidates: also the next best start time on each frequency
     bool weakCheck = true; // weak decodes must be plausible messages (see plausibleWeak)
     double weakBelow = -18;
     bool contest = false;  // the operator takes part in a contest: its exchanges are expected
