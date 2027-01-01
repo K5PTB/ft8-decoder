@@ -1,6 +1,8 @@
 # What ft8dec improves over the WSJT-X 3.3 decoder
 
 ft8dec build 0.1-8e1190a against WSJT-X 3.3.0-beta14 (`wsjt-codec`), both at Deep. Measured 2026-12-31.
+WSJT-Z 2.0.24, an unofficial version of WSJT-X by SQ9FVE, is included for FT8. Its hybrid decoder runs WSJT-X's multithreaded decoder,
+removes what that found, then runs the standard decoder on the rest. It was built from its author's source and not run on FT4.
 
 ft8dec starts from WSJT-X's own decoder: the algorithms of 3.0.2's standard decoder, rewritten in C++. Everything below
 was added to that. Without the WSJT-X developers' work there would be nothing to improve.
@@ -9,20 +11,21 @@ was added to that. Without the WSJT-X developers' work there would be nothing to
 
 FT8, on recordings and test signals that were not used while developing:
 
-| FT8 | WSJT-X 3.3 beta14 | ft8dec | Change |
-|---|---|---|---|
-| Decodes in 96 recorded slots (20, 30 and 40 m) | 5,531 | 6,530 | +18% |
-| Decodes, 4 ft whip, 20 m, 100 slots | 1,947 | 2,214 | +14% |
-| Decodes, Hustler 6BTV, 20 m, 49 slots | 2,772 | 3,217 | +16% |
-| Test signals added to real recordings, found at -8 dB | 56% | 75% | +19 points |
-| The same at -11 dB | 45% | 70% | +24 points |
-| The same at -14 dB | 25% | 41% | +16 points |
-| Weakest signal found half the time, steady signal in plain noise | -21.1 dB | -22.3 dB | 1.2 dB |
-| The same with heavy fading | -18.7 dB | -19.0 dB | 0.3 dB |
-| Messages found in simulated weak QSOs | 62% | 72% | +10 points |
-| Reply from the station you are working, at -24 dB | 50% | 85% | +35 points |
+| FT8 | WSJT-X 3.3 beta14 | WSJT-Z 2.0.24 | ft8dec | ft8dec against beta14 |
+|---|---|---|---|---|
+| Decodes in 96 recorded slots (20, 30 and 40 m) | 5,531 | 6,072 | 6,530 | +18% |
+| Decodes, 4 ft whip, 20 m, 100 slots | 1,947 | 2,108 | 2,214 | +14% |
+| Decodes, Hustler 6BTV, 20 m, 49 slots | 2,772 | 3,033 | 3,217 | +16% |
+| Test signals added to real recordings, found at -8 dB | 56% | 56% | 75% | +19 points |
+| The same at -11 dB | 45% | 52% | 70% | +24 points |
+| The same at -14 dB | 25% | 24% | 41% | +16 points |
+| Weakest signal found half the time, steady signal in plain noise | -21.1 dB | -21.4 dB | -22.3 dB | 1.2 dB |
+| The same with heavy fading | -18.7 dB | -18.9 dB | -19.0 dB | 0.3 dB |
+| Messages found in simulated weak QSOs | 62% | 64% | 72% | +10 points |
+| Reply from the station you are working, at -24 dB | 50% | 80% | 85% | +35 points |
 
 Of the 613 added signals at -17 dB and up that beta14 missed, ft8dec found 165. It missed 4 that beta14 found.
+WSJT-Z found 47 of the 613 and missed 32 that beta14 found.
 
 | FT4 | WSJT-X 3.3 beta14 | ft8dec | Change |
 |---|---|---|---|
@@ -31,9 +34,9 @@ Of the 613 added signals at -17 dB and up that beta14 missed, ft8dec found 165. 
 | Reply from the station you are working, at -20 dB | 28% | 48% | +20 points |
 | Weakest signal found half the time, steady / fading | -17.7 / -15.5 dB | -17.8 / -15.8 dB | 0.1 / 0.3 dB |
 
-**False decodes.** In 200 slots of pure noise, neither program made any. In the simulated crowded bands and QSOs, FT8 gave
-3 for ft8dec and none for beta14; FT4 gave none for either. Told of a QSO with a station that was not on the air, over 894
-slots, ft8dec made 0 false replies and beta14 4.
+**False decodes.** In 200 slots of pure noise, none of the three made any. In the simulated crowded bands and QSOs, FT8 gave
+3 for ft8dec, 1 for WSJT-Z and none for beta14; FT4 gave none for ft8dec or beta14. Told of a QSO with a station that was not on the air, over 894
+slots, ft8dec and WSJT-Z made 0 false replies and beta14 4.
 
 **Are the extra decodes real?** On the whip, 197 of ft8dec's extra decodes came from the audio alone, not from messages heard
 in the slots before. For 177 of them there is other evidence: a call in the message was heard on the 6BTV 8 miles away
@@ -48,6 +51,7 @@ Apple M2, four busy 20 m slots, best of three runs, seconds per slot. Elapsed is
 |---|---|---|---|
 | beta14 Deep | 1.00 | 0.99 | 211 |
 | beta14 Deep, its multithreaded decoder | 0.28 | 1.12 | 204 |
+| WSJT-Z, its default start, 8 threads | 4.01 | 8.86 | 216 |
 | **ft8dec Deep, all cores** | **0.70** | **3.21** | **228** |
 | ft8dec Deep, one core | 2.42 | 2.40 | 228 |
 | beta14 Normal | 0.50 | 0.49 | 192 |
